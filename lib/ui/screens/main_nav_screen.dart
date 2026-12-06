@@ -1,0 +1,239 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../../core/constants/app_colors.dart';
+import '../../providers/anime_provider.dart';
+import '../../providers/bookmark_provider.dart';
+import 'home_screen.dart';
+import 'movies_screen.dart';
+import 'live_action_screen.dart';
+import 'manga_screen.dart';
+import 'search_screen.dart';
+import 'subscriptions_screen.dart';
+import 'news_screen.dart';
+import 'library_screen.dart';
+import '../widgets/horizontal_fade_scroll_bar.dart';
+
+class MainNavScreen extends StatefulWidget {
+  const MainNavScreen({super.key});
+
+  @override
+  State<MainNavScreen> createState() => _MainNavScreenState();
+}
+
+class _MainNavScreenState extends State<MainNavScreen> {
+  int _currentIndex = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bookmarks = Provider.of<BookmarkProvider>(context);
+    final animeProv = Provider.of<AnimeProvider>(context);
+    final unreadSubs = bookmarks.countUnreadEpisodes(animeProv.recentEpisodes);
+
+    final screens = [
+      const HomeScreen(),
+      const MoviesScreen(),
+      const LiveActionScreen(),
+      const MangaScreen(),
+      const SearchScreen(),
+      SubscriptionsScreen(
+        onExploreTap: () {
+          setState(() => _currentIndex = 0);
+        },
+      ),
+      const NewsScreen(),
+      const LibraryScreen(),
+    ];
+
+    return Scaffold(
+      body: IndexedStack(
+        index: _currentIndex,
+        children: screens,
+      ),
+      bottomNavigationBar: LayoutBuilder(
+        builder: (context, constraints) {
+          final isPortrait = constraints.maxWidth < 600;
+          final navBg = isDark ? AppColors.darkBackground : AppColors.lightBackground;
+          final selectedColor = isDark ? AppColors.lemonGreen : const Color(0xFF6B9400);
+          final unselectedColor = isDark ? AppColors.darkTextMuted : AppColors.lightTextMuted;
+
+          if (!isPortrait) {
+            return Container(
+              decoration: BoxDecoration(
+                color: navBg,
+                border: Border(
+                  top: BorderSide(
+                    color: isDark ? AppColors.darkDivider : AppColors.lightDivider,
+                    width: 0.8,
+                  ),
+                ),
+              ),
+              child: BottomNavigationBar(
+                type: BottomNavigationBarType.fixed,
+                backgroundColor: navBg,
+                currentIndex: _currentIndex,
+                onTap: (index) => setState(() => _currentIndex = index),
+                selectedItemColor: selectedColor,
+                unselectedItemColor: unselectedColor,
+                selectedFontSize: 10.0,
+                unselectedFontSize: 10.0,
+                items: [
+                  const BottomNavigationBarItem(
+                    icon: Icon(Icons.home_outlined),
+                    activeIcon: Icon(Icons.home),
+                    label: 'Home',
+                  ),
+                  const BottomNavigationBarItem(
+                    icon: Icon(Icons.movie_filter_outlined),
+                    activeIcon: Icon(Icons.movie_filter_rounded),
+                    label: 'Movies',
+                  ),
+                  const BottomNavigationBarItem(
+                    icon: Icon(Icons.live_tv_outlined),
+                    activeIcon: Icon(Icons.live_tv_rounded),
+                    label: 'Live Action',
+                  ),
+                  const BottomNavigationBarItem(
+                    icon: Icon(Icons.menu_book_outlined),
+                    activeIcon: Icon(Icons.menu_book_rounded),
+                    label: 'Manga/Novels',
+                  ),
+                  const BottomNavigationBarItem(
+                    icon: Icon(Icons.search_outlined),
+                    activeIcon: Icon(Icons.search),
+                    label: 'Search',
+                  ),
+                  BottomNavigationBarItem(
+                    icon: _subsIcon(Icons.subscriptions_outlined, unreadSubs),
+                    activeIcon: _subsIcon(Icons.subscriptions, unreadSubs),
+                    label: 'Subs',
+                  ),
+                  const BottomNavigationBarItem(
+                    icon: Icon(Icons.newspaper_outlined),
+                    activeIcon: Icon(Icons.newspaper_rounded),
+                    label: 'News',
+                  ),
+                  const BottomNavigationBarItem(
+                    icon: Icon(Icons.person_outline),
+                    activeIcon: Icon(Icons.person),
+                    label: 'You',
+                  ),
+                ],
+              ),
+            );
+          }
+
+          final navItems = [
+            (icon: Icons.home_outlined, activeIcon: Icons.home, label: 'Home', badge: 0),
+            (icon: Icons.movie_filter_outlined, activeIcon: Icons.movie_filter_rounded, label: 'Movies', badge: 0),
+            (icon: Icons.live_tv_outlined, activeIcon: Icons.live_tv_rounded, label: 'Live Action', badge: 0),
+            (icon: Icons.menu_book_outlined, activeIcon: Icons.menu_book_rounded, label: 'Manga/Novels', badge: 0),
+            (icon: Icons.search_outlined, activeIcon: Icons.search, label: 'Search', badge: 0),
+            (icon: Icons.subscriptions_outlined, activeIcon: Icons.subscriptions, label: 'Subs', badge: unreadSubs),
+            (icon: Icons.newspaper_outlined, activeIcon: Icons.newspaper_rounded, label: 'News', badge: 0),
+            (icon: Icons.person_outline, activeIcon: Icons.person, label: 'You', badge: 0),
+          ];
+
+          return Container(
+            decoration: BoxDecoration(
+              color: navBg,
+              border: Border(
+                top: BorderSide(
+                  color: isDark ? AppColors.darkDivider : AppColors.lightDivider,
+                  width: 0.8,
+                ),
+              ),
+            ),
+            child: SafeArea(
+              top: false,
+              child: SizedBox(
+                height: 60,
+                child: HorizontalFadeScrollBar(
+                  fadeColor: navBg,
+                  fadeWidth: 28,
+                  builder: (context, controller) => SingleChildScrollView(
+                    controller: controller,
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    child: Row(
+                      children: [
+                        for (int i = 0; i < navItems.length; i++)
+                          InkWell(
+                            onTap: () => setState(() => _currentIndex = i),
+                            borderRadius: BorderRadius.circular(10),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minWidth: 74, minHeight: 56),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (navItems[i].badge > 0)
+                                      _subsIcon(
+                                        _currentIndex == i ? navItems[i].activeIcon : navItems[i].icon,
+                                        navItems[i].badge,
+                                      )
+                                    else
+                                      Icon(
+                                        _currentIndex == i ? navItems[i].activeIcon : navItems[i].icon,
+                                        size: 22,
+                                        color: _currentIndex == i ? selectedColor : unselectedColor,
+                                      ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      navItems[i].label,
+                                      maxLines: 1,
+                                      softWrap: false,
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: _currentIndex == i ? FontWeight.bold : FontWeight.w500,
+                                        color: _currentIndex == i ? selectedColor : unselectedColor,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _subsIcon(IconData icon, int unreadCount) {
+    if (unreadCount <= 0) return Icon(icon);
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Icon(icon),
+        Positioned(
+          right: -6,
+          top: -4,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+            decoration: BoxDecoration(
+              color: Colors.redAccent,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              unreadCount > 9 ? '9+' : '$unreadCount',
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 8.5,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}

@@ -1,0 +1,543 @@
+import 'package:flutter/material.dart';
+import '../core/models/anime.dart';
+import '../core/services/anilist_service.dart';
+import '../core/services/anisearch_service.dart';
+import '../core/services/live_action_service.dart';
+
+class AnimeProvider with ChangeNotifier {
+  final AniListService _aniListService;
+  final AniSearchService _aniSearchService;
+  final LiveActionService _liveActionService;
+
+  List<Anime> _trending = [];
+  List<Anime> _popularSeason = [];
+  List<Anime> _topRated = [];
+  List<Anime> _upcoming = [];
+  List<AiringEpisodeItem> _recentEpisodes = [];
+  List<Anime> _searchResults = [];
+  List<Anime> _movies = [];
+
+  bool _isHomeLoading = false;
+  bool _isSearchLoading = false;
+  bool _isLoadingMoreSearch = false;
+  bool _hasMoreSearch = true;
+  int _searchPage = 1;
+  bool _isMoviesLoading = false;
+  bool _isLoadingMoreHome = false;
+  String? _homeError;
+  String? _searchError;
+  String? _moviesError;
+  String _currentSearchQuery = '';
+  String _moviesSearchQuery = '';
+  int _moviesPage = 1;
+  bool _hasMoreMovies = true;
+  bool _isLoadingMoreMovies = false;
+  String _moviesCategory = 'recent'; // 'recent', 'popular', 'upcoming'
+  String _homeCategory = 'all'; // 'all', 'latest', 'trending', 'popular', 'top_rated', 'upcoming'
+  bool _includeNsfw = false;
+  int _searchRequestId = 0;
+
+  // Subscribed chronological episode feed + infinite scroll
+  List<AiringEpisodeItem> _subscribedEpisodes = [];
+  bool _isLoadingSubEps = false;
+  bool _isLoadingMoreSubEps = false;
+  bool _subEpsHasMore = true;
+  int _subEpsPage = 1;
+  bool _subEpsDescending = true;
+  String _subEpsIdsKey = '';
+  List<int> _subEpsMediaIds = [];
+
+  final Map<String, int> _homePages = {
+    'latest': 2, // fetchMultiplePages loads pages 1 & 2 initially
+    'trending': 1,
+    'popular': 1,
+    'top_rated': 1,
+    'upcoming': 1,
+  };
+  final Map<String, bool> _homeHasMore = {
+    'latest': true,
+    'trending': true,
+    'popular': true,
+    'top_rated': true,
+    'upcoming': true,
+  };
+
+  AnimeProvider(
+    this._aniListService, {
+    AniSearchService? aniSearchService,
+    LiveActionService? liveActionService,
+  })  : _aniSearchService = aniSearchService ?? AniSearchService(),
+        _liveActionService = liveActionService ?? LiveActionService();
+
+  List<Anime> get trending => _trending;
+  List<Anime> get popularSeason => _popularSeason;
+  List<Anime> get topRated => _topRated;
+  List<Anime> get upcoming => _upcoming;
+  List<AiringEpisodeItem> get recentEpisodes => _recentEpisodes;
+  List<Anime> get searchResults => _searchResults;
+  List<Anime> get movies => _movies;
+  Anime? get spotlightAnime => _trending.isNotEmpty ? _trending.first : null;
+  bool get includeNsfw => _includeNsfw;
+  List<AiringEpisodeItem> get subscribedEpisodes => _subscribedEpisodes;
+  bool get isLoadingSubEps => _isLoadingSubEps;
+  bool get isLoadingMoreSubEps => _isLoadingMoreSubEps;
+  bool get subEpsHasMore => _subEpsHasMore;
+  bool get subEpsDescending => _subEpsDescending;
+
+  Future<void> setIncludeNsfw(bool value, {bool reload = true}) async {
+    if (_includeNsfw == value) return;
+    _includeNsfw = value;
+    notifyListeners();
+    if (!reload) return;
+    await fetchHomeData();
+    if (_movies.isNotEmpty || _moviesSearchQuery.isNotEmpty) {
+      await fetchMovies(refresh: true);
+    }
+    if (_currentSearchQuery.isNotEmpty) {
+      await search(_currentSearchQuery);
+    }
+    if (_subEpsMediaIds.isNotEmpty) {
+      await fetchSubscribedEpisodes(_subEpsMediaIds, refresh: true);
+    }
+  }
+
+  Future<void> fetchSubscribedEpisodes(
+    List<int> mediaIds, {
+    bool refresh = false,
+    bool? descending,
+  }) async {
+    final cleanIds = mediaIds.where((id) => id > 0).toSet().toList()..sort();
+    if (cleanIds.isEmpty) {
+      _subscribedEpisodes = [];
+      _subEpsIdsKey = '';
+      _subEpsMediaIds = [];
+      _subEpsHasMore = false;
+      notifyListeners();
+      return;
+    }
+
+    final nextDesc = descending ?? _subEpsDescending;
+    final idsKey = '${cleanIds.join(",")}_$nextDesc$_includeNsfw';
+    if (!refresh && idsKey == _subEpsIdsKey && _subscribedEpisodes.isNotEmpty) {
+      return;
+    }
+
+    _subEpsMediaIds = cleanIds;
+    _subEpsDescending = nextDesc;
+    _subEpsIdsKey = idsKey;
+    _subEpsPage = 1;
+    _subEpsHasMore = true;
+    _isLoadingSubEps = true;
+    notifyListeners();
+
+    try {
+      final fetched = await _aniListService.getSubscribedEpisodes(
+        cleanIds,
+        page: 1,
+        perPage: 30,
+        descending: _subEpsDescending,
+        includeNsfw: _includeNsfw,
+      );
+      _subscribedEpisodes = fetched;
+      _subEpsHasMore = fetched.length >= 25;
+    } catch (_) {
+      _subEpsHasMore = false;
+    } finally {
+      _isLoadingSubEps = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadMoreSubscribedEpisodes() async {
+    if (_isLoadingMoreSubEps || _isLoadingSubEps || !_subEpsHasMore || _subEpsMediaIds.isEmpty) {
+      return;
+    }
+    _isLoadingMoreSubEps = true;
+    notifyListeners();
+    try {
+      final nextPage = _subEpsPage + 1;
+      final fetched = await _aniListService.getSubscribedEpisodes(
+        _subEpsMediaIds,
+        page: nextPage,
+        perPage: 30,
+        descending: _subEpsDescending,
+        includeNsfw: _includeNsfw,
+      );
+      final seen = _subscribedEpisodes.map((e) => '${e.anime.id}_${e.episode}').toSet();
+      final unique = fetched.where((e) => seen.add('${e.anime.id}_${e.episode}')).toList();
+      _subEpsPage = nextPage;
+      _subscribedEpisodes.addAll(unique);
+      _subEpsHasMore = fetched.length >= 25 && unique.isNotEmpty;
+    } catch (_) {
+      _subEpsHasMore = false;
+    } finally {
+      _isLoadingMoreSubEps = false;
+      notifyListeners();
+    }
+  }
+
+  bool get isHomeLoading => _isHomeLoading;
+  bool get isLoadingMoreHome => _isLoadingMoreHome;
+  bool get hasMoreHomeCategory => _homeHasMore[_homeCategory] ?? false;
+  bool get isSearchLoading => _isSearchLoading;
+  bool get isLoadingMoreSearch => _isLoadingMoreSearch;
+  bool get hasMoreSearch => _hasMoreSearch;
+  bool get isMoviesLoading => _isMoviesLoading;
+  bool get isLoadingMoreMovies => _isLoadingMoreMovies;
+  bool get hasMoreMovies => _hasMoreMovies;
+  String? get homeError => _homeError;
+  String? get searchError => _searchError;
+  String? get moviesError => _moviesError;
+  String get currentSearchQuery => _currentSearchQuery;
+  String get moviesSearchQuery => _moviesSearchQuery;
+  String get moviesCategory => _moviesCategory;
+  String get homeCategory => _homeCategory;
+
+  Future<void> setHomeCategory(String category) async {
+    if (_homeCategory == category) return;
+    _homeCategory = category;
+    notifyListeners();
+    if (category == 'upcoming' && _upcoming.isEmpty) {
+      await loadMoreHomeCategory(reset: true);
+    }
+  }
+
+  Future<void> loadMoreHomeCategory({bool reset = false}) async {
+    if (_homeCategory == 'all') return;
+    if (_isLoadingMoreHome) return;
+    if (!reset && !hasMoreHomeCategory) return;
+
+    _isLoadingMoreHome = true;
+    notifyListeners();
+
+    try {
+      final cat = _homeCategory;
+      final nextPage = reset ? 1 : (_homePages[cat] ?? 1) + 1;
+
+      if (cat == 'latest') {
+        final fetched = await _aniListService.getRecentlyReleasedEpisodes(
+          page: nextPage,
+          perPage: 30,
+          fetchMultiplePages: false,
+          includeNsfw: _includeNsfw,
+        );
+        if (reset) _recentEpisodes = [];
+        final existingKeys = _recentEpisodes.map((e) => '${e.anime.id}_${e.episode}').toSet();
+        final unique = fetched.where((e) => existingKeys.add('${e.anime.id}_${e.episode}')).toList();
+        _recentEpisodes.addAll(unique);
+        _homePages[cat] = nextPage;
+        _homeHasMore[cat] = fetched.length >= 20 && unique.isNotEmpty;
+      } else {
+        List<Anime> fetched;
+        if (cat == 'trending') {
+          fetched = await _aniListService.getTrending(page: nextPage, perPage: 25, includeNsfw: _includeNsfw);
+        } else if (cat == 'popular') {
+          fetched = await _aniListService.getPopularThisSeason(page: nextPage, perPage: 25, includeNsfw: _includeNsfw);
+        } else if (cat == 'top_rated') {
+          fetched = await _aniListService.getTopRated(page: nextPage, perPage: 25, includeNsfw: _includeNsfw);
+        } else {
+          fetched = await _aniListService.getUpcoming(page: nextPage, perPage: 25, includeNsfw: _includeNsfw);
+        }
+
+        final target = switch (cat) {
+          'trending' => _trending,
+          'popular' => _popularSeason,
+          'top_rated' => _topRated,
+          'upcoming' => _upcoming,
+          _ => <Anime>[],
+        };
+        if (reset) target.clear();
+        final seen = target.map((a) => a.id).toSet();
+        final unique = fetched.where((a) => seen.add(a.id)).toList();
+        target.addAll(unique);
+        _homePages[cat] = nextPage;
+        _homeHasMore[cat] = fetched.length >= 20 && unique.isNotEmpty;
+      }
+    } catch (_) {
+      _homeHasMore[_homeCategory] = false;
+    } finally {
+      _isLoadingMoreHome = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> fetchHomeData() async {
+    _isHomeLoading = true;
+    _homeError = null;
+    notifyListeners();
+
+    try {
+      // Fetch all 5 feeds in parallel for fast startup
+      final trendingFuture = _aniListService.getTrending(perPage: 20, includeNsfw: _includeNsfw);
+      final popularFuture = _aniListService.getPopularThisSeason(perPage: 20, includeNsfw: _includeNsfw);
+      final topRatedFuture = _aniListService.getTopRated(perPage: 20, includeNsfw: _includeNsfw);
+      final recentFuture = _aniListService.getRecentlyReleasedEpisodes(
+        perPage: 30,
+        fetchMultiplePages: true,
+        includeNsfw: _includeNsfw,
+      );
+      final upcomingFuture = _aniListService.getUpcoming(perPage: 20, includeNsfw: _includeNsfw);
+
+      _trending = await trendingFuture;
+      _popularSeason = await popularFuture;
+      _topRated = await topRatedFuture;
+      _recentEpisodes = await recentFuture;
+      _upcoming = await upcomingFuture;
+
+      _homePages['latest'] = 2;
+      _homePages['trending'] = 1;
+      _homePages['popular'] = 1;
+      _homePages['top_rated'] = 1;
+      _homePages['upcoming'] = 1;
+      for (final k in _homeHasMore.keys) {
+        _homeHasMore[k] = true;
+      }
+    } catch (e) {
+      _homeError = 'Failed to load anime feed. Check internet connection.';
+    } finally {
+      _isHomeLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> search(String query) async {
+    final reqId = ++_searchRequestId;
+    _currentSearchQuery = query.trim();
+    if (_currentSearchQuery.isEmpty) {
+      _searchResults = [];
+      _searchPage = 1;
+      _hasMoreSearch = false;
+      _searchError = null;
+      _isSearchLoading = false;
+      notifyListeners();
+      return;
+    }
+
+    _searchPage = 1;
+    _hasMoreSearch = true;
+    _isSearchLoading = true;
+    _searchError = null;
+    notifyListeners();
+
+    try {
+      final results = await Future.wait([
+        _aniListService
+            .search(_currentSearchQuery, page: 1, perPage: 25, includeNsfw: _includeNsfw)
+            .catchError((_) => const <Anime>[]),
+        _aniSearchService
+            .browseAnime(page: 1, query: _currentSearchQuery)
+            .catchError((_) => const <Anime>[]),
+      ]);
+      if (reqId != _searchRequestId) return;
+
+      final primary = List<Anime>.from(results[0]);
+      final seenTitles = primary
+          .map((a) => a.displayTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), ''))
+          .toSet();
+      for (final item in results[1]) {
+        final key = item.displayTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+        if (key.isEmpty || seenTitles.add(key)) {
+          primary.add(item);
+        }
+      }
+
+      var usedBetaCnoFallback = false;
+      if (primary.isEmpty) {
+        final fallbackHits = await _liveActionService
+            .browseBetaCno(
+              query: _currentSearchQuery,
+              mediaTypeFilter: 'anime',
+              page: 1,
+            )
+            .catchError((_) => const <LiveActionItem>[]);
+        if (reqId != _searchRequestId) return;
+
+        final animatedHits = fallbackHits.where((h) => h.isAnimated).toList();
+        if (animatedHits.isNotEmpty) {
+          usedBetaCnoFallback = true;
+          for (final item in animatedHits) {
+            final converted = LiveActionService.toPlayableAnime(
+              item,
+              LiveActionDetail(
+                item: item,
+                description: item.description,
+                genres: const ['Animation'],
+                episodes: const [],
+              ),
+            ).copyWith(
+              format: item.isMovieItem ? 'MOVIE' : 'ANIME',
+            );
+            final key = converted.displayTitle
+                .toLowerCase()
+                .replaceAll(RegExp(r'[^a-z0-9]'), '');
+            if (key.isEmpty || seenTitles.add(key)) {
+              primary.add(converted);
+            }
+          }
+        }
+      }
+
+      _searchResults = primary;
+      _hasMoreSearch = !usedBetaCnoFallback && primary.isNotEmpty;
+    } catch (e) {
+      if (reqId == _searchRequestId) {
+        _searchError = 'Error searching anime.';
+        _hasMoreSearch = false;
+      }
+    } finally {
+      if (reqId == _searchRequestId) {
+        _isSearchLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> loadMoreSearch() async {
+    if (_isLoadingMoreSearch || !_hasMoreSearch || _currentSearchQuery.isEmpty) return;
+    _isLoadingMoreSearch = true;
+    notifyListeners();
+    try {
+      final nextPage = _searchPage + 1;
+      final results = await Future.wait([
+        _aniListService
+            .search(_currentSearchQuery, page: nextPage, perPage: 25, includeNsfw: _includeNsfw)
+            .catchError((_) => const <Anime>[]),
+        _aniSearchService
+            .browseAnime(page: nextPage, query: _currentSearchQuery)
+            .catchError((_) => const <Anime>[]),
+      ]);
+      final existingIds = _searchResults.map((a) => a.id).toSet();
+      final existingTitles = _searchResults
+          .map((a) => a.displayTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), ''))
+          .toSet();
+      final added = <Anime>[];
+      for (final item in [...results[0], ...results[1]]) {
+        final tKey = item.displayTitle.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+        if (existingIds.add(item.id) && (tKey.isEmpty || existingTitles.add(tKey))) {
+          added.add(item);
+        }
+      }
+      _searchPage = nextPage;
+      _searchResults.addAll(added);
+      _hasMoreSearch = added.isNotEmpty;
+    } catch (_) {
+      _hasMoreSearch = false;
+    } finally {
+      _isLoadingMoreSearch = false;
+      notifyListeners();
+    }
+  }
+
+  void clearSearch() {
+    ++_searchRequestId;
+    _currentSearchQuery = '';
+    _searchResults = [];
+    _searchPage = 1;
+    _hasMoreSearch = false;
+    _searchError = null;
+    _isSearchLoading = false;
+    notifyListeners();
+  }
+
+  /// Switch Movies Category tab ('recent', 'popular', 'upcoming')
+  Future<void> setMoviesCategory(String category) async {
+    if (_moviesCategory == category && _movies.isNotEmpty) return;
+    _moviesCategory = category;
+    _moviesSearchQuery = '';
+    await fetchMovies(refresh: true);
+  }
+
+  /// Fetch Anime Movies with pagination and category support
+  Future<void> fetchMovies({bool refresh = false}) async {
+    if (_movies.isNotEmpty && !refresh) return;
+
+    _moviesPage = 1;
+    _hasMoreMovies = true;
+    _isMoviesLoading = true;
+    _moviesError = null;
+    notifyListeners();
+
+    try {
+      final fetched = await _aniListService.getMovies(
+        page: _moviesPage,
+        perPage: 25,
+        category: _moviesCategory,
+        search: _moviesSearchQuery.isNotEmpty ? _moviesSearchQuery : null,
+        includeNsfw: _includeNsfw,
+      );
+      _movies = fetched;
+      _hasMoreMovies = fetched.length >= 25;
+    } catch (e) {
+      _moviesError = 'Failed to load movies. Check internet connection.';
+    } finally {
+      _isMoviesLoading = false;
+      notifyListeners();
+    }
+  }
+
+  /// Load next page of Anime Movies (infinite scroll)
+  Future<void> loadMoreMovies() async {
+    if (_isLoadingMoreMovies || !_hasMoreMovies || _isMoviesLoading) return;
+
+    _isLoadingMoreMovies = true;
+    notifyListeners();
+
+    try {
+      final nextPage = _moviesPage + 1;
+      final fetched = await _aniListService.getMovies(
+        page: nextPage,
+        perPage: 25,
+        category: _moviesCategory,
+        search: _moviesSearchQuery.isNotEmpty ? _moviesSearchQuery : null,
+        includeNsfw: _includeNsfw,
+      );
+
+      if (fetched.isNotEmpty) {
+        _moviesPage = nextPage;
+        final existingIds = _movies.map((m) => m.id).toSet();
+        final newItems = fetched.where((m) => !existingIds.contains(m.id)).toList();
+        _movies.addAll(newItems);
+        _hasMoreMovies = fetched.length >= 25;
+      } else {
+        _hasMoreMovies = false;
+      }
+    } catch (_) {
+      // Non-fatal error on pagination
+    } finally {
+      _isLoadingMoreMovies = false;
+      notifyListeners();
+    }
+  }
+
+  /// Search exclusively within Anime Movies
+  Future<void> searchMovies(String query) async {
+    _moviesSearchQuery = query.trim();
+    _moviesPage = 1;
+    _hasMoreMovies = true;
+    _isMoviesLoading = true;
+    _moviesError = null;
+    notifyListeners();
+
+    try {
+      final fetched = await _aniListService.getMovies(
+        page: 1,
+        perPage: 25,
+        search: _moviesSearchQuery.isNotEmpty ? _moviesSearchQuery : null,
+        category: _moviesCategory,
+        includeNsfw: _includeNsfw,
+      );
+      _movies = fetched;
+      _hasMoreMovies = fetched.length >= 25;
+    } catch (e) {
+      _moviesError = 'Error searching movies.';
+    } finally {
+      _isMoviesLoading = false;
+      notifyListeners();
+    }
+  }
+
+  void clearMoviesSearch() {
+    _moviesSearchQuery = '';
+    fetchMovies(refresh: true);
+  }
+}

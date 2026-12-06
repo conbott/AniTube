@@ -1,0 +1,207 @@
+import 'dart:io' show File, FileMode, Platform;
+import 'dart:async';
+import 'dart:ui' show PointerDeviceKind;
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show DeviceOrientation, SystemChrome;
+import 'package:provider/provider.dart';
+import 'package:fvp/fvp.dart' as fvp;
+import 'core/services/storage_service.dart';
+import 'core/services/anilist_service.dart';
+import 'core/services/appwrite_sync_service.dart';
+import 'core/services/google_sync_service.dart';
+import 'core/services/hianime_scraper.dart';
+import 'core/services/gogo_scraper.dart';
+import 'core/services/animegg_scraper.dart';
+import 'core/services/download_service.dart';
+import 'core/theme/app_theme.dart';
+import 'providers/settings_provider.dart';
+import 'providers/bookmark_provider.dart';
+import 'providers/history_provider.dart';
+import 'providers/anime_provider.dart';
+import 'providers/player_provider.dart';
+import 'providers/download_provider.dart';
+import 'ui/screens/main_nav_screen.dart';
+
+void _logError(String msg) {
+  try {
+    File('startup_error.log').writeAsStringSync('$msg\n', mode: FileMode.append);
+  } catch (_) {}
+}
+
+void main() async {
+  runZonedGuarded(() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    _logError('WidgetsFlutterBinding initialized');
+
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+      ]);
+    }
+
+    FlutterError.onError = (FlutterErrorDetails details) {
+      _logError('FlutterError: ${details.exceptionAsString()}\n${details.stack}');
+    };
+
+    // Enable video playback with native HLS (.m3u8) & multi-platform support
+    try {
+      final isAndroid = !kIsWeb && Platform.isAndroid;
+      fvp.registerWith(options: {
+        'platforms': ['windows', 'android', 'linux', 'macos'],
+        'video.decoders': isAndroid
+            ? ['AMediaCodec:copy=1', 'FFmpeg']
+            : ['D3D11', 'DXVA', 'NVDEC', 'FFmpeg'],
+        'lowLatency': 0,
+        'player': {
+          'avio.reconnect': '1',
+          'avio.reconnect_streamed': '1',
+          'avio.reconnect_delay_max': '3',
+          'avio.rw_timeout': '8000000',
+          'buffer': '2000+60000',
+          'demux.buffer.ranges': '8',
+        },
+      });
+      _logError('FVP (MDK) registered successfully');
+    } catch (e, st) {
+      _logError('FVP registration error: $e\n$st');
+    }
+
+    // Initialize Local Storage & restore durable local backup snapshot if needed
+    _logError('Initializing StorageService...');
+    final storage = await StorageService.init();
+    final settingsProvider = SettingsProvider(storage);
+
+    // Initialize default Appwrite Cloud client + restore active session if configured
+    final initProf = storage.loadProfile();
+    await AppwriteSyncService.instance.initialize(
+      customEndpoint: initProf.appwriteEndpoint,
+      customProjectId: initProf.appwriteProjectId,
+    );
+    final activeAw = await AppwriteSyncService.instance.getCurrentUser();
+    if (activeAw != null) {
+      await settingsProvider.handleAppwriteSession(activeAw.email, activeAw.displayName);
+    }
+
+    try {
+      await GoogleSyncService(storage).mergeFromLocalSnapshot();
+    } catch (_) {}
+    final initialNsfw = storage.loadProfile().showNsfw;
+    if (storage.loadProfile().isGoogleSignedIn) {
+      final lastSig = storage.loadLastSyncedCloudSignature();
+      GoogleSyncService.pendingChangesNotifier.value =
+          lastSig != null && lastSig != storage.computeSyncStateSignature();
+      unawaited(GoogleSyncService(storage).syncNow());
+    }
+    _logError('StorageService initialized');
+
+    // Initialize Network & Scraper Services
+    final aniListService = AniListService();
+    final hianimeScraper = HiAnimeScraper();
+    final gogoScraper = GogoScraper();
+    final animeggScraper = AnimeggScraper();
+    final downloadService = DownloadService();
+
+    runApp(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: settingsProvider),
+          ChangeNotifierProvider(create: (_) => BookmarkProvider(storage)),
+          ChangeNotifierProvider(create: (_) => HistoryProvider(storage)),
+          ChangeNotifierProvider(create: (_) => DownloadProvider(storage, downloadService)),
+          ChangeNotifierProvider(
+            create: (_) => AnimeProvider(aniListService)
+              ..setIncludeNsfw(initialNsfw, reload: false)
+              ..fetchHomeData(),
+          ),
+          ChangeNotifierProvider(
+            create: (_) => PlayerProvider(
+              hianimeScraper,
+              aniListService: aniListService,
+              gogoScraper: gogoScraper,
+              animeggScraper: animeggScraper,
+            ),
+          ),
+        ],
+        child: const AniTubeApp(),
+      ),
+    );
+    _logError('runApp called successfully');
+  }, (error, stack) {
+    _logError('Uncaught zone error: $error\n$stack');
+  });
+}
+
+class AppScrollBehavior extends MaterialScrollBehavior {
+  const AppScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+        PointerDeviceKind.unknown,
+      };
+}
+
+class AniTubeApp extends StatelessWidget {
+  const AniTubeApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = Provider.of<SettingsProvider>(context);
+
+    return MaterialApp(
+      title: 'AniTube',
+      debugShowCheckedModeBanner: false,
+      scrollBehavior: const AppScrollBehavior(),
+      theme: AppTheme.lightTheme(fontScale: settings.fontScale),
+      darkTheme: AppTheme.darkTheme(fontScale: settings.fontScale),
+      themeMode: settings.themeMode,
+      home: const _LifecycleSyncGate(child: MainNavScreen()),
+    );
+  }
+}
+
+/// Flushes pending cloud sync changes automatically on app background/exit
+/// when unsynced local changes exist since the last 5-minute sync batch.
+class _LifecycleSyncGate extends StatefulWidget {
+  final Widget child;
+  const _LifecycleSyncGate({required this.child});
+
+  @override
+  State<_LifecycleSyncGate> createState() => _LifecycleSyncGateState();
+}
+
+class _LifecycleSyncGateState extends State<_LifecycleSyncGate> {
+  AppLifecycleListener? _listener;
+
+  @override
+  void initState() {
+    super.initState();
+    _listener = AppLifecycleListener(
+      onPause: _flushIfPending,
+      onDetach: _flushIfPending,
+    );
+  }
+
+  void _flushIfPending() {
+    if (!GoogleSyncService.pendingChangesNotifier.value) return;
+    try {
+      final settings = Provider.of<SettingsProvider>(context, listen: false);
+      if (settings.isGoogleSignedIn && !settings.isSyncing) {
+        unawaited(settings.syncCloudNow());
+      }
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _listener?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
