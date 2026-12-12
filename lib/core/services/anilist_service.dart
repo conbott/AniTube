@@ -5,6 +5,42 @@ import '../models/manga.dart';
 import '../utils/manga_deduplicator.dart';
 import '../utils/search_relevance.dart';
 
+/// Result from AniList GraphQL `Staff(search: $name)` lookup containing
+/// staff name aliases, `staffMedia(type: MANGA)` titles/synonyms, and works.
+class AniListStaffLookup {
+  final String? fullName;
+  final String? nativeName;
+  final List<String> alternativeNames;
+  final List<String> mediaTitles;
+  final List<MangaSummary> works;
+
+  const AniListStaffLookup({
+    this.fullName,
+    this.nativeName,
+    this.alternativeNames = const [],
+    this.mediaTitles = const [],
+    this.works = const [],
+  });
+
+  List<String> get allNameAliases {
+    final seen = <String>{};
+    final out = <String>[];
+    void add(String? raw) {
+      final clean = (raw ?? '').trim();
+      if (clean.isNotEmpty && seen.add(clean.toLowerCase())) {
+        out.add(clean);
+      }
+    }
+
+    add(fullName);
+    add(nativeName);
+    for (final alt in alternativeNames) {
+      add(alt);
+    }
+    return out;
+  }
+}
+
 class AniListService {
   static const String _endpoint = 'https://graphql.anilist.co';
 
@@ -782,13 +818,153 @@ class AniListService {
     final trimmed = raw.trim();
     final spaced = trimmed
         .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}')
+        .replaceAll(RegExp(r'[,/]+'), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
+    final tokens = spaced
+        .split(RegExp(r'\s+'))
+        .where((t) => t.isNotEmpty)
+        .toList();
+    final reversed = tokens.length == 2 ? '${tokens[1]} ${tokens[0]}' : '';
+    final folded = MangaDeduplicator.foldAuthorRomanization(spaced)
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final collapsed = spaced.replaceAll(RegExp(r'\s+'), '');
+
     final out = <String>{
       if (spaced.isNotEmpty) spaced,
       if (trimmed.isNotEmpty) trimmed,
+      if (reversed.isNotEmpty) reversed,
+      if (folded.isNotEmpty && folded.toLowerCase() != spaced.toLowerCase()) folded,
+      if (collapsed.isNotEmpty) collapsed,
     };
     return out.toList();
+  }
+
+  /// Public AniList GraphQL `Staff(search: $name)` lookup returning
+  /// `name { full, native, alternative }`, `staffMedia(type: MANGA)` titles/synonyms,
+  /// and parsed [MangaSummary] works.
+  Future<AniListStaffLookup?> fetchStaffByName(
+    String name, {
+    bool includeNsfw = false,
+  }) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return null;
+    const staffQuery = '''
+      query (\$search: String) {
+        Staff(search: \$search) {
+          name { full native alternative }
+          staffMedia(type: MANGA, sort: [POPULARITY_DESC], perPage: 50) {
+            nodes {
+              id
+              idMal
+              isAdult
+              format
+              status
+              chapters
+              countryOfOrigin
+              startDate { year }
+              averageScore
+              title { romaji english native }
+              synonyms
+              coverImage { large medium }
+            }
+          }
+        }
+      }
+    ''';
+
+    final variants = _buildAuthorVariants(trimmed);
+    for (final variant in variants) {
+      try {
+        final data = await _postQuery(staffQuery, {'search': variant});
+        final staff = data['Staff'] as Map<String, dynamic>?;
+        if (staff == null) continue;
+        final nameObj = staff['name'] as Map<String, dynamic>? ?? const {};
+        final staffName = (nameObj['full'] ?? '').toString().trim();
+        final nativeName = (nameObj['native'] ?? '').toString().trim();
+        final altNames = <String>[
+          for (final alt in (nameObj['alternative'] as List<dynamic>? ?? const []))
+            if (alt.toString().trim().isNotEmpty) alt.toString().trim(),
+        ];
+        final candidateNames = <String>[
+          if (staffName.isNotEmpty) staffName,
+          if (nativeName.isNotEmpty) nativeName,
+          ...altNames,
+        ];
+        if (!MangaDeduplicator.authorMatchesAnyAlias(variants, candidateNames)) {
+          continue;
+        }
+        final resolvedAuthorName = staffName.isNotEmpty ? staffName : trimmed;
+        final nodes = (staff['staffMedia']?['nodes'] as List<dynamic>? ?? const [])
+            .whereType<Map<String, dynamic>>();
+        final out = <MangaSummary>[];
+        final mediaTitles = <String>{};
+        final seen = <String>{};
+        for (final node in nodes) {
+          final isAdult = node['isAdult'] == true;
+          if (!includeNsfw && isAdult) continue;
+          final tObj = node['title'] as Map<String, dynamic>? ?? const {};
+          final eng = (tObj['english'] ?? '').toString().trim();
+          final rom = (tObj['romaji'] ?? '').toString().trim();
+          final nat = (tObj['native'] ?? '').toString().trim();
+          if (eng.isNotEmpty) mediaTitles.add(eng);
+          if (rom.isNotEmpty) mediaTitles.add(rom);
+          if (nat.isNotEmpty) mediaTitles.add(nat);
+          final synonyms = <String>[
+            for (final syn in (node['synonyms'] as List<dynamic>? ?? const []))
+              if (syn.toString().trim().isNotEmpty) syn.toString().trim(),
+          ];
+          mediaTitles.addAll(synonyms);
+
+          final title = eng.isNotEmpty ? eng : (rom.isNotEmpty ? rom : nat);
+          if (title.isEmpty || !seen.add('${node['id']}')) continue;
+
+          final fmt = (node['format'] ?? '').toString().toUpperCase();
+          final country = (node['countryOfOrigin'] ?? '').toString().toUpperCase();
+          final mangaType = fmt.contains('NOVEL')
+              ? 'novel'
+              : (country == 'KR' ? 'manhwa' : (country == 'CN' ? 'manhua' : 'manga'));
+          final cov = (node['coverImage']?['large'] ?? node['coverImage']?['medium'] ?? '')
+              .toString()
+              .trim();
+          final score = (node['averageScore'] as num?)?.toDouble();
+          final chCount = (node['chapters'] as num?)?.toInt();
+          final alId = (node['id'] as num?)?.toInt();
+
+          out.add(MangaSummary(
+            id: 'al_${node['id']}',
+            title: title,
+            url: 'https://anilist.co/manga/${node['id']}',
+            coverImage: cov,
+            latestChapter: chCount != null ? '$chCount Chapters' : (node['status'] ?? '').toString(),
+            status: (node['status'] ?? 'Unknown').toString(),
+            source: 'anilist_author',
+            altTitles: [
+              if (rom.isNotEmpty && rom != title) rom,
+              if (nat.isNotEmpty && nat != title) nat,
+              for (final syn in synonyms)
+                if (syn != title) syn,
+            ],
+            authors: [resolvedAuthorName],
+            type: mangaType,
+            year: (node['startDate']?['year'] as num?)?.toInt(),
+            rating: score != null && score > 0 ? double.parse((score / 10).toStringAsFixed(1)) : null,
+            anilistId: alId,
+            malId: (node['idMal'] as num?)?.toInt(),
+            isNsfw: isAdult,
+          ));
+        }
+        return AniListStaffLookup(
+          fullName: staffName.isNotEmpty ? staffName : null,
+          nativeName: nativeName.isNotEmpty ? nativeName : null,
+          alternativeNames: altNames,
+          mediaTitles: mediaTitles.toList(),
+          works: out,
+        );
+      } catch (_) {}
+    }
+    return null;
   }
 
   /// Resolve alternate titles, romaji/english forms, and author works for manga search fallback.
@@ -799,46 +975,9 @@ class AniListService {
 
     try {
       if (byAuthor) {
-        const staffQuery = '''
-          query (\$search: String) {
-            Staff(search: \$search) {
-              name { full native alternative }
-              staffMedia(type: MANGA, sort: [POPULARITY_DESC], perPage: 25) {
-                nodes {
-                  title { romaji english }
-                  synonyms
-                }
-              }
-            }
-          }
-        ''';
-        for (final variant in _buildAuthorVariants(trimmed)) {
-          try {
-            final data = await _postQuery(staffQuery, {'search': variant});
-            final staff = data['Staff'] as Map<String, dynamic>?;
-            if (staff == null) continue;
-            final nameObj = staff['name'] as Map<String, dynamic>? ?? const {};
-            final candidateNames = <String>[
-              if ((nameObj['full'] ?? '').toString().trim().isNotEmpty)
-                nameObj['full'].toString().trim(),
-              if ((nameObj['native'] ?? '').toString().trim().isNotEmpty)
-                nameObj['native'].toString().trim(),
-              for (final alt in (nameObj['alternative'] as List<dynamic>? ?? const []))
-                if (alt.toString().trim().isNotEmpty) alt.toString().trim(),
-            ];
-            if (!MangaDeduplicator.authorMatchesQuery(trimmed, candidateNames)) {
-              continue;
-            }
-            final nodes = (staff['staffMedia']?['nodes'] as List<dynamic>?) ?? const [];
-            for (final node in nodes.whereType<Map<String, dynamic>>()) {
-              final t = node['title'] as Map<String, dynamic>?;
-              final r = t?['romaji'] as String?;
-              final e = t?['english'] as String?;
-              if (r != null && r.isNotEmpty) titles.add(r);
-              if (e != null && e.isNotEmpty) titles.add(e);
-            }
-            if (titles.isNotEmpty) return titles.toList();
-          } catch (_) {}
+        final staff = await fetchStaffByName(trimmed);
+        if (staff != null) {
+          return staff.mediaTitles;
         }
         return const [];
       }
@@ -877,104 +1016,8 @@ class AniListService {
     String authorQuery, {
     bool includeNsfw = false,
   }) async {
-    final trimmed = authorQuery.trim();
-    if (trimmed.isEmpty) return const [];
-    const staffQuery = '''
-      query (\$search: String) {
-        Staff(search: \$search) {
-          name { full native alternative }
-          staffMedia(type: MANGA, sort: [POPULARITY_DESC], perPage: 50) {
-            nodes {
-              id
-              idMal
-              isAdult
-              format
-              status
-              chapters
-              countryOfOrigin
-              startDate { year }
-              averageScore
-              title { romaji english native }
-              synonyms
-              coverImage { large medium }
-            }
-          }
-        }
-      }
-    ''';
-
-    for (final variant in _buildAuthorVariants(trimmed)) {
-      try {
-        final data = await _postQuery(staffQuery, {'search': variant});
-        final staff = data['Staff'] as Map<String, dynamic>?;
-        if (staff == null) continue;
-        final nameObj = staff['name'] as Map<String, dynamic>? ?? const {};
-        final staffName = (nameObj['full'] ?? '').toString().trim();
-        final candidateNames = <String>[
-          if (staffName.isNotEmpty) staffName,
-          if ((nameObj['native'] ?? '').toString().trim().isNotEmpty)
-            nameObj['native'].toString().trim(),
-          for (final alt in (nameObj['alternative'] as List<dynamic>? ?? const []))
-            if (alt.toString().trim().isNotEmpty) alt.toString().trim(),
-        ];
-        if (!MangaDeduplicator.authorMatchesQuery(trimmed, candidateNames)) {
-          continue;
-        }
-        final resolvedAuthorName = staffName.isNotEmpty ? staffName : trimmed;
-        final nodes = (staff['staffMedia']?['nodes'] as List<dynamic>? ?? const [])
-            .whereType<Map<String, dynamic>>();
-        final out = <MangaSummary>[];
-        final seen = <String>{};
-        for (final node in nodes) {
-          final isAdult = node['isAdult'] == true;
-          if (!includeNsfw && isAdult) continue;
-          final tObj = node['title'] as Map<String, dynamic>? ?? const {};
-          final eng = (tObj['english'] ?? '').toString().trim();
-          final rom = (tObj['romaji'] ?? '').toString().trim();
-          final nat = (tObj['native'] ?? '').toString().trim();
-          final title = eng.isNotEmpty ? eng : (rom.isNotEmpty ? rom : nat);
-          if (title.isEmpty || !seen.add('${node['id']}')) continue;
-
-          final fmt = (node['format'] ?? '').toString().toUpperCase();
-          final country = (node['countryOfOrigin'] ?? '').toString().toUpperCase();
-          final mangaType = fmt.contains('NOVEL')
-              ? 'novel'
-              : (country == 'KR' ? 'manhwa' : (country == 'CN' ? 'manhua' : 'manga'));
-          final cov = (node['coverImage']?['large'] ?? node['coverImage']?['medium'] ?? '')
-              .toString()
-              .trim();
-          final score = (node['averageScore'] as num?)?.toDouble();
-          final chCount = (node['chapters'] as num?)?.toInt();
-          final alId = (node['id'] as num?)?.toInt();
-
-          out.add(MangaSummary(
-            id: 'al_${node['id']}',
-            title: title,
-            url: 'https://anilist.co/manga/${node['id']}',
-            coverImage: cov,
-            latestChapter: chCount != null ? '$chCount Chapters' : (node['status'] ?? '').toString(),
-            status: (node['status'] ?? 'Unknown').toString(),
-            source: 'anilist_author',
-            altTitles: [
-              if (rom.isNotEmpty && rom != title) rom,
-              if (nat.isNotEmpty && nat != title) nat,
-              for (final syn in (node['synonyms'] as List<dynamic>? ?? const []))
-                if (syn.toString().trim().isNotEmpty && syn.toString().trim() != title)
-                  syn.toString().trim(),
-            ],
-            authors: [resolvedAuthorName],
-            type: mangaType,
-            year: (node['startDate']?['year'] as num?)?.toInt(),
-            rating: score != null && score > 0 ? double.parse((score / 10).toStringAsFixed(1)) : null,
-            anilistId: alId,
-            malId: (node['idMal'] as num?)?.toInt(),
-            isNsfw: isAdult,
-          ));
-        }
-        return out;
-      } catch (_) {}
-    }
-    return const [];
+    final staff = await fetchStaffByName(authorQuery, includeNsfw: includeNsfw);
+    return staff?.works ?? const [];
   }
 
   /// Fetch public AniList user list entries (`ANIME` or `MANGA`) for bookmark migration.

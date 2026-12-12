@@ -56,14 +56,18 @@ class MangaKatanaService {
   Future<List<MangaSummary>> fetchAuthorWorksByUrl(
     String authorUrl, {
     String? authorName,
+    List<String> aliasQueries = const [],
     bool includeNsfw = false,
   }) async {
     final resolved = _absUrl(authorUrl);
     if (resolved.isEmpty) return [];
+    final isVerifiedAuthorUrl = resolved.toLowerCase().contains('/author/');
     final items = await _fetchListPage(
       resolved,
       authorFilter: authorName,
+      aliasQueries: aliasQueries,
       allowAuthorlessFromHeading: true,
+      isVerifiedAuthorUrl: isVerifiedAuthorUrl,
     );
     return includeNsfw ? items : items.where((m) => !m.isNsfw).toList();
   }
@@ -83,6 +87,7 @@ class MangaKatanaService {
     final items = await _fetchListPage(
       url,
       authorFilter: byAuthor ? trimmed : null,
+      aliasQueries: byAuthor ? aliasQueries : const [],
       allowAuthorlessFromHeading: false,
     );
     final safe = includeNsfw ? items : items.where((m) => !m.isNsfw).toList();
@@ -98,7 +103,9 @@ class MangaKatanaService {
   Future<List<MangaSummary>> _fetchListPage(
     String url, {
     String? authorFilter,
+    List<String> aliasQueries = const [],
     bool allowAuthorlessFromHeading = false,
+    bool isVerifiedAuthorUrl = false,
   }) async {
     lastError = null;
     lastErrorIsConnection = false;
@@ -114,7 +121,9 @@ class MangaKatanaService {
       return parseListHtml(
         res.body,
         authorFilter: authorFilter,
+        aliasQueries: aliasQueries,
         allowAuthorlessFromHeading: allowAuthorlessFromHeading,
+        isVerifiedAuthorUrl: isVerifiedAuthorUrl,
         responseUri: res.request?.url,
       );
     } catch (e) {
@@ -165,10 +174,17 @@ class MangaKatanaService {
   static List<MangaSummary> parseListHtml(
     String html, {
     String? authorFilter,
+    List<String> aliasQueries = const [],
     bool allowAuthorlessFromHeading = false,
+    bool isVerifiedAuthorUrl = false,
     Uri? responseUri,
   }) {
     final doc = html_parser.parse(html);
+    final authorAliases = <String>[
+      if (authorFilter != null && authorFilter.trim().isNotEmpty) authorFilter.trim(),
+      for (final a in aliasQueries)
+        if (a.trim().isNotEmpty) a.trim(),
+    ];
 
     // Direct redirect to single manga page on exact-title/single-work search:
     // detect before scanning `.item[data-id]` so sidebar "More from Author"
@@ -184,9 +200,8 @@ class MangaKatanaService {
             .map((e) => e.text.trim())
             .where((s) => s.isNotEmpty)
             .toList();
-        if (authorFilter != null &&
-            authorFilter.trim().isNotEmpty &&
-            !MangaDeduplicator.authorMatchesQuery(authorFilter, authors)) {
+        if (authorAliases.isNotEmpty &&
+            !MangaDeduplicator.authorMatchesAnyAlias(authorAliases, authors)) {
           return const [];
         }
         final cover = _extractImgUrl(doc.querySelector('.cover img'));
@@ -220,7 +235,8 @@ class MangaKatanaService {
     }
 
     bool dedicatedAuthorHeadingMatch = false;
-    if (authorFilter != null && authorFilter.trim().isNotEmpty) {
+    bool verifiedAuthorEndpoint = isVerifiedAuthorUrl;
+    if (authorAliases.isNotEmpty || isVerifiedAuthorUrl) {
       if (_isDirectoryPath(responseUri) &&
           (responseUri?.queryParameters['search'] ?? '').isEmpty) {
         return const [];
@@ -234,6 +250,12 @@ class MangaKatanaService {
             (canUri?.queryParameters['search'] ?? '').isEmpty) {
           return const [];
         }
+        if ((canUri?.path.toLowerCase() ?? '').contains('/author/')) {
+          verifiedAuthorEndpoint = true;
+        }
+      }
+      if ((responseUri?.path.toLowerCase() ?? '').contains('/author/')) {
+        verifiedAuthorEndpoint = true;
       }
 
       // Dedicated author heading elements only — never match <title> or <input value="...">.
@@ -249,11 +271,11 @@ class MangaKatanaService {
       if (_looksLikeDirectoryLabel(titleText) && dedicatedHeadings.isEmpty) {
         return const [];
       }
-      if (allowAuthorlessFromHeading) {
+      if (allowAuthorlessFromHeading && authorAliases.isNotEmpty) {
         dedicatedAuthorHeadingMatch = dedicatedHeadings.any(
           (h) =>
               !_looksLikeDirectoryLabel(h) &&
-              MangaDeduplicator.authorMatchesQuery(authorFilter, [h]),
+              MangaDeduplicator.authorMatchesAnyAlias(authorAliases, [h]),
         );
       }
     }
@@ -280,16 +302,17 @@ class MangaKatanaService {
           .toSet()
           .toList();
 
-      if (authorFilter != null && authorFilter.trim().isNotEmpty) {
+      if (authorAliases.isNotEmpty) {
         if (authors.isNotEmpty) {
-          if (!MangaDeduplicator.authorMatchesQuery(authorFilter, authors)) {
+          if (!verifiedAuthorEndpoint &&
+              !MangaDeduplicator.authorMatchesAnyAlias(authorAliases, authors)) {
             continue;
           }
-        } else if (!dedicatedAuthorHeadingMatch) {
+        } else if (!dedicatedAuthorHeadingMatch && !verifiedAuthorEndpoint) {
           // Fail-closed: never accept cards missing author metadata on generic directory/search HTML.
           continue;
         } else {
-          authors = [authorFilter.trim()];
+          authors = [authorAliases.first];
         }
       }
 

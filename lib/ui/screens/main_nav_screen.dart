@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
+import '../../core/services/google_sync_service.dart';
 import '../../providers/anime_provider.dart';
 import '../../providers/bookmark_provider.dart';
+import '../../providers/history_provider.dart';
+import '../../providers/settings_provider.dart';
 import 'home_screen.dart';
 import 'movies_screen.dart';
 import 'live_action_screen.dart';
@@ -22,6 +26,65 @@ class MainNavScreen extends StatefulWidget {
 
 class _MainNavScreenState extends State<MainNavScreen> {
   int _currentIndex = 0;
+  bool _initialSyncExecuted = false;
+  Timer? _periodicSyncTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_runInitialSyncThenStartTimer());
+    });
+  }
+
+  Future<void> _runInitialSyncThenStartTimer() async {
+    if (_initialSyncExecuted || !mounted) return;
+    _initialSyncExecuted = true;
+
+    SettingsProvider? settings;
+    BookmarkProvider? bookmarks;
+    HistoryProvider? history;
+    try {
+      settings = Provider.of<SettingsProvider>(context, listen: false);
+    } catch (_) {}
+    try {
+      bookmarks = Provider.of<BookmarkProvider>(context, listen: false);
+    } catch (_) {}
+    try {
+      history = Provider.of<HistoryProvider>(context, listen: false);
+    } catch (_) {}
+
+    if (settings == null) return;
+    settings.attachSyncProviders(bookmarks: bookmarks, history: history);
+
+    if (settings.isGoogleSignedIn) {
+      await settings.syncCloudBidirectional(
+        force: true,
+        bookmarkProvider: bookmarks,
+        historyProvider: history,
+      );
+    }
+
+    if (!mounted) return;
+    _periodicSyncTimer?.cancel();
+    _periodicSyncTimer = Timer.periodic(GoogleSyncService.autoSyncInterval, (_) {
+      if (!mounted) return;
+      if (!settings!.isGoogleSignedIn || settings.isSyncing) return;
+      unawaited(
+        settings.syncCloudBidirectional(
+          force: true,
+          bookmarkProvider: bookmarks,
+          historyProvider: history,
+        ),
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _periodicSyncTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {

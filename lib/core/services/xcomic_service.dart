@@ -130,23 +130,30 @@ class XComicService {
   }
 
   /// Searches XComic via `/search?word=<query>` and ranks matching titles
-  /// (or verifies author metadata strictly when [byAuthor] is true).
+  /// (or verifies author metadata / verified bibliography strictly when [byAuthor] is true).
   Future<List<MangaSummary>> searchManga(
     String query, {
     int page = 1,
     bool byAuthor = false,
     bool includeNsfw = false,
     List<String> aliasQueries = const [],
+    Set<String> verifiedTitleKeys = const {},
   }) async {
     lastError = null;
     lastErrorIsConnection = false;
     final trimmed = query.trim();
     if (trimmed.isEmpty) return const [];
+    final allAliases = <String>{
+      trimmed,
+      for (final a in aliasQueries)
+        if (a.trim().isNotEmpty) a.trim(),
+    }.toList();
     final queries = byAuthor
         ? <String>{
             trimmed,
             trimmed.replaceAll(RegExp(r'\s+'), ''),
-          }.toList()
+            for (final a in aliasQueries.take(3)) a.trim(),
+          }.where((s) => s.isNotEmpty).toList()
         : <String>[trimmed];
 
     for (final q in queries) {
@@ -167,12 +174,21 @@ class XComicService {
         final items = parseListHtml(res.body);
         final safe = includeNsfw ? items : items.where((m) => !m.isNsfw).toList();
         if (byAuthor) {
-          // Strict fail-closed author verification on generic search: reject cards missing author metadata.
-          final matched = safe
-              .where((m) =>
-                  m.authors.isNotEmpty &&
-                  MangaDeduplicator.authorMatchesQuery(trimmed, m.authors))
-              .toList();
+          // Strict fail-closed author verification on generic search: reject cards
+          // missing author metadata unless their normalized title matches a verified
+          // bibliography entry (e.g. AniList Staff media).
+          final matched = safe.where((m) {
+            if (m.authors.isNotEmpty &&
+                MangaDeduplicator.authorMatchesAnyAlias(allAliases, m.authors)) {
+              return true;
+            }
+            if (verifiedTitleKeys.isNotEmpty &&
+                MangaDeduplicator.aliasKeysFor(m)
+                    .any((k) => k.length >= 4 && verifiedTitleKeys.contains(k))) {
+              return true;
+            }
+            return false;
+          }).toList();
           if (matched.isNotEmpty) return matched;
           continue;
         }
@@ -249,6 +265,7 @@ class XComicService {
   Future<List<MangaSummary>> fetchAuthorWorksByUrl(
     String authorUrl, {
     String? authorName,
+    List<String> aliasQueries = const [],
     bool includeNsfw = false,
   }) async {
     lastError = null;
@@ -271,6 +288,11 @@ class XComicService {
       final effectiveAuthor = (authorName != null && authorName.trim().isNotEmpty)
           ? authorName.trim()
           : (queryWord ?? '');
+      final allAliases = <String>[
+        if (effectiveAuthor.isNotEmpty) effectiveAuthor,
+        for (final a in aliasQueries)
+          if (a.trim().isNotEmpty) a.trim(),
+      ];
       if (_isFallbackDirectoryRedirect(res, expectedAuthor: effectiveAuthor)) {
         return const [];
       }
@@ -284,8 +306,8 @@ class XComicService {
       return safe
           .where((m) =>
               m.authors.isEmpty ||
-              effectiveAuthor.isEmpty ||
-              MangaDeduplicator.authorMatchesQuery(effectiveAuthor, m.authors))
+              allAliases.isEmpty ||
+              MangaDeduplicator.authorMatchesAnyAlias(allAliases, m.authors))
           .map((m) => (m.authors.isEmpty && displayAuthor.isNotEmpty)
               ? m.copyWith(authors: [displayAuthor])
               : m)

@@ -44,6 +44,12 @@ class WatchHistoryItem {
     return '${m}m left';
   }
 
+  String get historyKey => animeId != 0
+      ? '$animeId'
+      : (mediaSlug != null && mediaSlug!.trim().isNotEmpty
+          ? mediaSlug!.trim()
+          : animeTitle.trim().toLowerCase());
+
   Map<String, dynamic> toJson() {
     return {
       'animeId': animeId,
@@ -58,7 +64,7 @@ class WatchHistoryItem {
       'category': category,
       'mediaSlug': mediaSlug,
       'mediaFormat': mediaFormat,
-      'updatedAt': updatedAt.toIso8601String(),
+      'updatedAt': updatedAt.toUtc().toIso8601String(),
     };
   }
 
@@ -76,9 +82,10 @@ class WatchHistoryItem {
       category: json['category'] as String? ?? 'sub',
       mediaSlug: json['mediaSlug'] as String?,
       mediaFormat: json['mediaFormat'] as String? ?? 'TV',
-      updatedAt: json['updatedAt'] != null
-          ? DateTime.tryParse(json['updatedAt'] as String) ?? DateTime.now()
-          : DateTime.now(),
+      updatedAt: (json['updatedAt'] != null
+              ? DateTime.tryParse(json['updatedAt'].toString()) ?? DateTime.now()
+              : DateTime.now())
+          .toUtc(),
     );
   }
 }

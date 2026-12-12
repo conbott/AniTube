@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'dart:io' show Platform;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:http/http.dart' as http;
 import '../models/manga.dart';
+import '../utils/manga_deduplicator.dart';
 import '../utils/network_error_helper.dart';
 import '../utils/search_relevance.dart';
 import 'doh_http_client.dart';
@@ -51,10 +53,11 @@ class MangaDexService {
   MangaDexService({
     http.Client? client,
     bool Function()? isDohEnabled,
-    bool enableThrottle = true,
+    bool? enableThrottle,
     DateTime Function()? now,
   })  : _client = client ?? DohHttpClient(isDohEnabled: isDohEnabled),
-        _enableThrottle = enableThrottle,
+        _enableThrottle = enableThrottle ??
+            (kIsWeb || !Platform.environment.containsKey('FLUTTER_TEST')),
         _now = now ?? DateTime.now;
 
   static void clearAtHomeCache() {
@@ -349,22 +352,30 @@ class MangaDexService {
     }
   }
 
-  /// Resolves an author query via `/author?name=...` -> `/manga?authors[]=...`
-  /// with normalized spacing (e.g. matching both `"StanLee"` and `"Stan Lee"`).
+  /// Resolves author UUIDs across top alias variants via `/author?name=...`,
+  /// then fetches paginated `/manga` works (`limit=100`) covering both `authors[]`
+  /// and `artists[]` credits with `includes[]=cover_art&includes[]=author&includes[]=artist`.
   Future<List<MangaSummary>> searchMangaByAuthor(
     String authorQuery, {
     bool includeNsfw = false,
-    int limit = 50,
+    int limit = 100,
+    List<String> aliasVariants = const [],
   }) async {
     lastError = null;
     lastErrorIsConnection = false;
     final trimmed = authorQuery.trim();
     if (trimmed.isEmpty) return const [];
 
-    final authorVariants = _buildAuthorQueryVariants(trimmed);
+    final allAliases = <String>{
+      trimmed,
+      for (final a in aliasVariants)
+        if (a.trim().isNotEmpty) a.trim(),
+    }.toList();
+
+    final queryVariants = _buildAuthorQueryVariants(trimmed, extraAliases: aliasVariants);
     final matchedAuthorIds = <String>{};
 
-    for (final variant in authorVariants) {
+    for (final variant in queryVariants.take(6)) {
       final uri = _buildApiUri('/author', {
         'name': variant,
         'limit': '10',
@@ -374,9 +385,8 @@ class MangaDexService {
       try {
         final decoded = jsonDecode(res.body);
         if (decoded is! Map<String, dynamic>) continue;
-        final ids = parseMatchingAuthorIds(decoded, trimmed);
+        final ids = parseMatchingAuthorIdsForAliases(decoded, allAliases);
         matchedAuthorIds.addAll(ids);
-        if (matchedAuthorIds.isNotEmpty) break;
       } catch (e) {
         debugPrint('[MangaDex] author lookup parse error: $e');
       }
@@ -384,70 +394,106 @@ class MangaDexService {
 
     if (matchedAuthorIds.isEmpty) return const [];
 
-    final mangaUri = _buildApiUri('/manga', {
-      'authors[]': matchedAuthorIds.take(5).toList(),
-      'limit': '$limit',
-      'includes[]': const ['cover_art', 'author'],
-      'contentRating[]': _contentRatings(includeNsfw),
-      'order[followedCount]': 'desc',
-    });
+    final targetIds = matchedAuthorIds.take(10).toList();
+    final pageLimit = limit.clamp(1, 100);
 
-    final mangaRes = await _get(mangaUri);
-    if (mangaRes == null || mangaRes.statusCode != 200) return const [];
-    try {
-      final decoded = jsonDecode(mangaRes.body);
-      if (decoded is! Map<String, dynamic>) return const [];
-      return parseMangaListJson(decoded, includeNsfw: includeNsfw);
-    } catch (e) {
-      lastError = 'MangaDex author works parse error: $e';
-      debugPrint('[MangaDex] author works parse error: $e');
-      return const [];
+    Future<List<MangaSummary>> fetchByRoleField(String roleField) async {
+      final collected = <MangaSummary>[];
+      int offset = 0;
+      const int maxPages = 5;
+      for (int page = 0; page < maxPages; page++) {
+        final mangaUri = _buildApiUri('/manga', {
+          roleField: targetIds,
+          'limit': '$pageLimit',
+          'offset': '$offset',
+          'includes[]': const ['cover_art', 'author', 'artist'],
+          'contentRating[]': _contentRatings(includeNsfw),
+          'order[followedCount]': 'desc',
+        });
+        final mangaRes = await _get(mangaUri);
+        if (mangaRes == null || mangaRes.statusCode != 200) break;
+        try {
+          final decoded = jsonDecode(mangaRes.body);
+          if (decoded is! Map<String, dynamic>) break;
+          final pageItems = parseMangaListJson(decoded, includeNsfw: includeNsfw);
+          collected.addAll(pageItems);
+
+          final rawData = decoded['data'] as List<dynamic>? ?? const [];
+          final total = (decoded['total'] as num?)?.toInt() ?? rawData.length;
+          offset += rawData.length;
+          if (rawData.length < pageLimit || offset >= total) break;
+        } catch (e) {
+          lastError = 'MangaDex author works parse error: $e';
+          debugPrint('[MangaDex] author works parse error: $e');
+          break;
+        }
+      }
+      return collected;
     }
+
+    final byAuthor = await fetchByRoleField('authors[]');
+    final byArtist = await fetchByRoleField('artists[]');
+
+    final seenIds = <String>{};
+    final combined = <MangaSummary>[];
+    for (final item in [...byAuthor, ...byArtist]) {
+      if (seenIds.add(item.id)) {
+        combined.add(item);
+      }
+    }
+    return combined;
   }
 
-  static List<String> _buildAuthorQueryVariants(String raw) {
-    final trimmed = raw.trim();
-    final spaced = trimmed
+  static List<String> _buildAuthorQueryVariants(
+    String raw, {
+    List<String> extraAliases = const [],
+  }) {
+    final seenLower = <String>{};
+    final variants = <String>[];
+
+    void addCandidate(String s) {
+      final clean = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (clean.isEmpty) return;
+      if (seenLower.add(clean.toLowerCase())) {
+        variants.add(clean);
+      }
+    }
+
+    String spacedFor(String input) => input
+        .trim()
         .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}')
+        .replaceAll(RegExp(r'[,/]+'), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
-    final collapsed = trimmed.replaceAll(RegExp(r'\s+'), '');
-    final variants = <String>{
-      if (spaced.isNotEmpty) spaced,
-      if (trimmed.isNotEmpty) trimmed,
-      if (collapsed.isNotEmpty) collapsed,
-    };
-    return variants.toList();
+
+    // 1. Prioritize direct query + explicit aliases first so .take(6) covers all top aliases.
+    final primarySpaced = spacedFor(raw);
+    addCandidate(primarySpaced);
+    addCandidate(raw);
+    for (final alias in extraAliases) {
+      addCandidate(alias);
+    }
+
+    // 2. Add folded, reversed, and collapsed expansions.
+    for (final input in [raw, ...extraAliases]) {
+      final spaced = spacedFor(input);
+      if (spaced.isEmpty) continue;
+      final tokens = spaced.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+      final reversed = tokens.length == 2 ? '${tokens[1]} ${tokens[0]}' : '';
+      final folded = MangaDeduplicator.foldAuthorRomanization(spaced)
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final collapsed = spaced.replaceAll(RegExp(r'\s+'), '');
+
+      if (folded.isNotEmpty) addCandidate(folded);
+      if (reversed.isNotEmpty) addCandidate(reversed);
+      if (collapsed.isNotEmpty) addCandidate(collapsed);
+    }
+    return variants;
   }
 
-  static String _normAuthor(String input) =>
-      input.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
-
-  static bool authorNameMatches(String query, String candidate) {
-    final qNorm = _normAuthor(query);
-    final cNorm = _normAuthor(candidate);
-    if (qNorm.isEmpty || cNorm.isEmpty) return false;
-    if (qNorm == cNorm) return true;
-    if (qNorm.length >= 4 && (cNorm.contains(qNorm) || qNorm.contains(cNorm))) {
-      return true;
-    }
-    // Handle "Last, First" vs "First Last"
-    final qTokens = query
-        .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}')
-        .toLowerCase()
-        .split(RegExp(r'[^a-z0-9]+'))
-        .where((t) => t.length >= 2)
-        .toSet();
-    final cTokens = candidate
-        .toLowerCase()
-        .split(RegExp(r'[^a-z0-9]+'))
-        .where((t) => t.length >= 2)
-        .toSet();
-    if (qTokens.length >= 2 && cTokens.containsAll(qTokens)) {
-      return true;
-    }
-    return false;
-  }
+  static bool authorNameMatches(String query, String candidate) =>
+      MangaDeduplicator.authorMatchesQuery(query, [candidate]);
 
   static Map<String, dynamic> _asMap(dynamic value) {
     if (value is Map<String, dynamic>) return value;
@@ -462,6 +508,12 @@ class MangaDexService {
   static List<String> parseMatchingAuthorIds(
     Map<String, dynamic> authorResponse,
     String query,
+  ) =>
+      parseMatchingAuthorIdsForAliases(authorResponse, [query]);
+
+  static List<String> parseMatchingAuthorIdsForAliases(
+    Map<String, dynamic> authorResponse,
+    Iterable<String> aliases,
   ) {
     final data = _asList(authorResponse['data']);
     final out = <String>[];
@@ -470,7 +522,9 @@ class MangaDexService {
       final id = (item['id'] ?? '').toString().trim();
       final attrs = _asMap(item['attributes']);
       final name = (attrs['name'] ?? '').toString().trim();
-      if (id.isNotEmpty && name.isNotEmpty && authorNameMatches(query, name)) {
+      if (id.isNotEmpty &&
+          name.isNotEmpty &&
+          MangaDeduplicator.authorMatchesAnyAlias(aliases, [name])) {
         out.add(id);
       }
     }

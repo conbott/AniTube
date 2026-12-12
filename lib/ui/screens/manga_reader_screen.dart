@@ -178,7 +178,7 @@ class _MangaReaderScreenState extends State<MangaReaderScreen> {
       pages = await _mgeko.getChapterPages(chapter.url);
     } else if (chapter.url.contains('xcomic.me')) {
       pages = await _xcomic.getChapterPages(chapter.url);
-    } else if (chapter.url.contains('mangaball.com')) {
+    } else if (chapter.url.contains('mangaball.net') || chapter.url.contains('mangaball.com')) {
       pages = await _mb.getChapterPages(chapter.url);
     } else if (chapter.url.contains('mangakatana.com')) {
       final urls = await _mk.getChapterPages(chapter.url);

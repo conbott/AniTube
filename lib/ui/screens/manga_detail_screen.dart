@@ -399,6 +399,7 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
                 followsTotal: d.followsTotal,
                 anilistUrl: d.anilistUrl,
                 malUrl: d.malUrl,
+                authorUrls: d.authorUrls,
               );
             });
           });
@@ -1068,8 +1069,19 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
                                   (authorName) {
                                     final originSource =
                                         detail?.summary.source ?? summary.source;
-                                    final matchedAuthorUrl = detail?.authorUrls[
+                                    String? matchedAuthorUrl = detail?.authorUrls[
                                         MangaDeduplicator.normalizeAuthor(authorName)];
+                                    if (matchedAuthorUrl == null &&
+                                        detail != null &&
+                                        detail.authorUrls.isNotEmpty) {
+                                      for (final entry in detail.authorUrls.entries) {
+                                        if (MangaDeduplicator.authorMatchesQuery(
+                                            authorName, [entry.key])) {
+                                          matchedAuthorUrl = entry.value;
+                                          break;
+                                        }
+                                      }
+                                    }
                                     return InkWell(
                                       onTap: () {
                                         Navigator.push(

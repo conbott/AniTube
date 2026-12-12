@@ -102,7 +102,7 @@ class ReadHistoryItem {
       'volumeTitle': volumeTitle,
       'pageIndex': pageIndex,
       'totalPages': totalPages,
-      'updatedAt': updatedAt.toIso8601String(),
+      'updatedAt': updatedAt.toUtc().toIso8601String(),
     };
   }
 
@@ -122,9 +122,10 @@ class ReadHistoryItem {
       volumeTitle: json['volumeTitle'] as String? ?? '',
       pageIndex: json['pageIndex'] as int? ?? 0,
       totalPages: json['totalPages'] as int? ?? 0,
-      updatedAt: json['updatedAt'] != null
-          ? DateTime.tryParse(json['updatedAt'] as String) ?? DateTime.now()
-          : DateTime.now(),
+      updatedAt: (json['updatedAt'] != null
+              ? DateTime.tryParse(json['updatedAt'].toString()) ?? DateTime.now()
+              : DateTime.now())
+          .toUtc(),
     );
   }
 }

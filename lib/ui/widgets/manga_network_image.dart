@@ -76,13 +76,14 @@ class MangaImageLoader {
         'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
       };
     }
-    if (lower.contains('mangaball.com') ||
+    if (lower.contains('mangaball.net') ||
+        lower.contains('mangaball.com') ||
         lower.contains('red-and-blue.net') ||
         lower.contains('poke-black-and-white.net') ||
         lower.contains('mbrtz.org')) {
       return const {
         'User-Agent': _chromeUa,
-        'Referer': 'https://mangaball.com/',
+        'Referer': 'https://mangaball.net/',
         'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
       };
     }

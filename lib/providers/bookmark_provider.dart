@@ -28,13 +28,19 @@ class BookmarkProvider with ChangeNotifier {
 
   Future<void> toggleBookmark(Anime anime) async {
     final index = _bookmarks.indexWhere((a) => a.id == anime.id);
-    if (index >= 0) {
+    final bool removed = index >= 0;
+    if (removed) {
       _bookmarks.removeAt(index);
     } else {
       _bookmarks.insert(0, anime);
     }
     notifyListeners();
     await _storage.saveSubscriptions(_bookmarks);
+    if (removed) {
+      await _storage.markSubscriptionDeleted(anime.id);
+    } else {
+      await _storage.markSubscriptionAdded(anime.id);
+    }
     _sync.scheduleAutoSync();
   }
 
@@ -42,24 +48,28 @@ class BookmarkProvider with ChangeNotifier {
     _bookmarks.removeWhere((a) => a.id == animeId);
     notifyListeners();
     await _storage.saveSubscriptions(_bookmarks);
+    await _storage.markSubscriptionDeleted(animeId);
     _sync.scheduleAutoSync();
   }
 
   Future<int> importAnimeBookmarks(List<Anime> incoming) async {
     final existingIds = _bookmarks.map((a) => a.id).toSet();
-    int added = 0;
+    final addedIds = <int>[];
     for (final a in incoming) {
       if (existingIds.add(a.id)) {
         _bookmarks.add(a);
-        added++;
+        addedIds.add(a.id);
       }
     }
-    if (added > 0) {
+    if (addedIds.isNotEmpty) {
       notifyListeners();
       await _storage.saveSubscriptions(_bookmarks);
+      for (final id in addedIds) {
+        await _storage.markSubscriptionAdded(id);
+      }
       _sync.scheduleAutoSync();
     }
-    return added;
+    return addedIds.length;
   }
 
   // --- Manga Bookmarks ---
@@ -69,48 +79,79 @@ class BookmarkProvider with ChangeNotifier {
 
   Future<void> toggleMangaBookmark(MangaSummary manga) async {
     final index = _mangaBookmarks.indexWhere((m) => m.id == manga.id && m.source == manga.source);
-    if (index >= 0) {
+    final bool removed = index >= 0;
+    if (removed) {
       _mangaBookmarks.removeAt(index);
     } else {
       _mangaBookmarks.insert(0, manga);
     }
     notifyListeners();
     await _storage.saveMangaBookmarks(_mangaBookmarks);
+    if (removed) {
+      await _storage.markMangaBookmarkDeleted(
+        manga.source,
+        manga.id,
+        fallbackTitle: manga.title,
+      );
+    } else {
+      await _storage.markMangaBookmarkAdded(
+        manga.source,
+        manga.id,
+        fallbackTitle: manga.title,
+      );
+    }
     _sync.scheduleAutoSync();
   }
 
   Future<int> importMangaBookmarks(List<MangaSummary> incoming) async {
-    final existingKeys = _mangaBookmarks.map((m) => '${m.source}:${m.id}').toSet();
-    int added = 0;
+    final existingKeys = _mangaBookmarks
+        .map((m) => StorageService.mangaBookmarkKey(m.source, m.id, fallbackTitle: m.title))
+        .toSet();
+    final addedItems = <MangaSummary>[];
     for (final m in incoming) {
-      if (existingKeys.add('${m.source}:${m.id}')) {
+      final key = StorageService.mangaBookmarkKey(m.source, m.id, fallbackTitle: m.title);
+      if (existingKeys.add(key)) {
         _mangaBookmarks.add(m);
-        added++;
+        addedItems.add(m);
       }
     }
-    if (added > 0) {
+    if (addedItems.isNotEmpty) {
       notifyListeners();
       await _storage.saveMangaBookmarks(_mangaBookmarks);
+      for (final m in addedItems) {
+        await _storage.markMangaBookmarkAdded(
+          m.source,
+          m.id,
+          fallbackTitle: m.title,
+        );
+      }
       _sync.scheduleAutoSync();
     }
-    return added;
+    return addedItems.length;
   }
 
   /// Batch-updates cover images for followed manga imported without artwork.
   Future<void> updateMangaBookmarkCovers(Map<String, String> resolvedCovers) async {
     if (resolvedCovers.isEmpty) return;
-    bool changed = false;
+    final updatedItems = <MangaSummary>[];
     for (int i = 0; i < _mangaBookmarks.length; i++) {
       final m = _mangaBookmarks[i];
       if (m.coverImage.trim().isNotEmpty) continue;
       final nextCover = resolvedCovers['${m.source}:${m.id}'];
       if (nextCover == null || nextCover.trim().isEmpty) continue;
       _mangaBookmarks[i] = m.copyWith(coverImage: nextCover.trim());
-      changed = true;
+      updatedItems.add(_mangaBookmarks[i]);
     }
-    if (changed) {
+    if (updatedItems.isNotEmpty) {
       notifyListeners();
       await _storage.saveMangaBookmarks(_mangaBookmarks);
+      for (final m in updatedItems) {
+        await _storage.markMangaBookmarkAdded(
+          m.source,
+          m.id,
+          fallbackTitle: m.title,
+        );
+      }
       _sync.scheduleAutoSync();
     }
   }

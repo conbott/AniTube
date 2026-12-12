@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import '../../providers/bookmark_provider.dart';
+import '../../providers/history_provider.dart';
 import 'storage_service.dart';
 import 'appwrite_sync_service.dart';
 
@@ -42,6 +44,23 @@ class GoogleSyncService {
   static Timer? _sharedBatchTimer;
   static DateTime? _lastLocalSnapshotAt;
   static bool _didCloudSyncThisSession = false;
+  static Future<bool>? _inFlightSync;
+  static BookmarkProvider? _attachedBookmarks;
+  static HistoryProvider? _attachedHistory;
+
+  static void attachProviders({
+    BookmarkProvider? bookmarks,
+    HistoryProvider? history,
+  }) {
+    if (bookmarks != null) _attachedBookmarks = bookmarks;
+    if (history != null) _attachedHistory = history;
+  }
+
+  static void resetSessionSyncState() {
+    _didCloudSyncThisSession = false;
+    _sharedBatchTimer?.cancel();
+    _sharedBatchTimer = null;
+  }
 
   GoogleSyncService(this._storage, {http.Client? client})
       : _client = client ?? http.Client();
@@ -332,16 +351,50 @@ class GoogleSyncService {
     }
     _sharedBatchTimer = Timer(autoSyncInterval, () {
       _sharedBatchTimer = null;
-      unawaited(syncNow());
+      unawaited(syncBidirectional(force: true));
     });
   }
 
-  /// Two-way non-destructive merge with Appwrite Cloud / Google Drive + local snapshot.
-  /// When [force] is false, avoids cloud network calls if state matches the last sync.
-  Future<bool> syncNow({bool force = false}) async {
+  /// Shared bidirectional cloud sync:
+  /// pull remote state -> merge per-item with local state -> persist merged state
+  /// locally and refresh Providers immediately -> push back to cloud only if
+  /// merged state differs from remote.
+  Future<bool> syncBidirectional({
+    bool force = false,
+    BookmarkProvider? bookmarkProvider,
+    HistoryProvider? historyProvider,
+    VoidCallback? onMerged,
+  }) {
+    final active = _inFlightSync;
+    if (active != null) return active;
+
+    final future = _runSyncBidirectional(
+      force: force,
+      bookmarkProvider: bookmarkProvider,
+      historyProvider: historyProvider,
+      onMerged: onMerged,
+    );
+    _inFlightSync = future;
+    future.whenComplete(() {
+      if (identical(_inFlightSync, future)) {
+        _inFlightSync = null;
+      }
+    });
+    return future;
+  }
+
+  Future<bool> _runSyncBidirectional({
+    bool force = false,
+    BookmarkProvider? bookmarkProvider,
+    HistoryProvider? historyProvider,
+    VoidCallback? onMerged,
+  }) async {
     _sharedBatchTimer?.cancel();
     _sharedBatchTimer = null;
     await writeLocalSnapshot();
+
+    final bp = bookmarkProvider ?? _attachedBookmarks;
+    final hp = historyProvider ?? _attachedHistory;
 
     final profile = _storage.loadProfile();
     if (!profile.isGoogleSignedIn) {
@@ -363,8 +416,13 @@ class GoogleSyncService {
       final folderOk = (profile.customSyncDir ?? '').trim().isNotEmpty
           ? await syncCustomFolderNow()
           : false;
-      final appwriteOk =
-          await AppwriteSyncService.instance.syncBackupNow(_storage, force: force);
+      final appwriteOk = await AppwriteSyncService.instance.syncBidirectional(
+        _storage,
+        force: force,
+        bookmarkProvider: bp,
+        historyProvider: hp,
+        onMerged: onMerged,
+      );
       if (appwriteOk) {
         _didCloudSyncThisSession = true;
         pendingChangesNotifier.value = false;
@@ -394,21 +452,30 @@ class GoogleSyncService {
         }
       }
 
-      // 2. Pull remote cloud state and non-destructively merge into local storage
-      String? remotePayloadSig;
+      // 2. Pull remote cloud state and merge per-item into local storage
+      String? remoteExactSig;
       if (fileId != null) {
         final pullRes = await _client.get(
           Uri.https('www.googleapis.com', '/drive/v3/files/$fileId', {'alt': 'media'}),
           headers: {'Authorization': 'Bearer $token'},
         ).timeout(const Duration(seconds: 12));
         if (pullRes.statusCode == 200 && pullRes.body.trim().isNotEmpty) {
-          remotePayloadSig = StorageService.computeSyncStateSignatureForJson(pullRes.body);
+          remoteExactSig =
+              StorageService.computeExactSyncStateSignatureForJson(pullRes.body);
           await _storage.mergeBackupJson(pullRes.body);
         }
       }
 
+      // Refresh live Providers immediately after local merge.
+      bp?.reload();
+      hp?.reload();
+      onMerged?.call();
+
       final mergedSig = _storage.computeSyncStateSignature();
-      if (fileId != null && remotePayloadSig != null && remotePayloadSig == mergedSig) {
+      final mergedExactSig = _storage.computeExactSyncStateSignature();
+      if (fileId != null &&
+          remoteExactSig != null &&
+          remoteExactSig == mergedExactSig) {
         await _storage.saveLastSyncedCloudSignature(mergedSig);
         _didCloudSyncThisSession = true;
         pendingChangesNotifier.value = false;
@@ -423,7 +490,7 @@ class GoogleSyncService {
         _didCloudSyncThisSession = true;
         pendingChangesNotifier.value = false;
         final updated = _storage.loadProfile().copyWith(
-              lastCloudSyncIso: DateTime.now().toIso8601String(),
+              lastCloudSyncIso: DateTime.now().toUtc().toIso8601String(),
             );
         await _storage.saveProfile(updated);
       }
@@ -432,6 +499,20 @@ class GoogleSyncService {
       return false;
     }
   }
+
+  /// Backward-compatible alias routed through [syncBidirectional].
+  Future<bool> syncNow({
+    bool force = false,
+    BookmarkProvider? bookmarkProvider,
+    HistoryProvider? historyProvider,
+    VoidCallback? onMerged,
+  }) =>
+      syncBidirectional(
+        force: force,
+        bookmarkProvider: bookmarkProvider,
+        historyProvider: historyProvider,
+        onMerged: onMerged,
+      );
 
   Future<bool> _uploadAppDataFile({
     required String token,

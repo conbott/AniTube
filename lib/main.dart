@@ -71,6 +71,12 @@ void main() async {
     _logError('Initializing StorageService...');
     final storage = await StorageService.init();
     final settingsProvider = SettingsProvider(storage);
+    final bookmarkProvider = BookmarkProvider(storage);
+    final historyProvider = HistoryProvider(storage);
+    settingsProvider.attachSyncProviders(
+      bookmarks: bookmarkProvider,
+      history: historyProvider,
+    );
 
     // Initialize default Appwrite Cloud client + restore active session if configured
     final initProf = storage.loadProfile();
@@ -80,18 +86,23 @@ void main() async {
     );
     final activeAw = await AppwriteSyncService.instance.getCurrentUser();
     if (activeAw != null) {
-      await settingsProvider.handleAppwriteSession(activeAw.email, activeAw.displayName);
+      await settingsProvider.handleAppwriteSession(
+        activeAw.email,
+        activeAw.displayName,
+        triggerSync: false,
+      );
     }
 
     try {
       await GoogleSyncService(storage).mergeFromLocalSnapshot();
+      bookmarkProvider.reload();
+      historyProvider.reload();
     } catch (_) {}
     final initialNsfw = storage.loadProfile().showNsfw;
     if (storage.loadProfile().isGoogleSignedIn) {
       final lastSig = storage.loadLastSyncedCloudSignature();
       GoogleSyncService.pendingChangesNotifier.value =
           lastSig != null && lastSig != storage.computeSyncStateSignature();
-      unawaited(GoogleSyncService(storage).syncNow());
     }
     _logError('StorageService initialized');
 
@@ -106,8 +117,8 @@ void main() async {
       MultiProvider(
         providers: [
           ChangeNotifierProvider.value(value: settingsProvider),
-          ChangeNotifierProvider(create: (_) => BookmarkProvider(storage)),
-          ChangeNotifierProvider(create: (_) => HistoryProvider(storage)),
+          ChangeNotifierProvider.value(value: bookmarkProvider),
+          ChangeNotifierProvider.value(value: historyProvider),
           ChangeNotifierProvider(create: (_) => DownloadProvider(storage, downloadService)),
           ChangeNotifierProvider(
             create: (_) => AnimeProvider(aniListService)

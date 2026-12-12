@@ -7,10 +7,10 @@ import '../utils/network_error_helper.dart';
 import '../utils/search_relevance.dart';
 import 'doh_http_client.dart';
 
-/// MangaBall.com scraper using its JSON `/api/v1` endpoints for catalog,
+/// MangaBall.net scraper using its JSON `/api/v1` endpoints for catalog,
 /// search, metadata, and chapter listings, plus SSR chapter HTML for pages.
 class MangaBallService {
-  static const String baseUrl = 'https://mangaball.com';
+  static const String baseUrl = 'https://mangaball.net';
   static const String apiBase = '$baseUrl/api/v1';
   static const String _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -35,6 +35,41 @@ class MangaBallService {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
       };
+
+  Future<http.Response> _postWithRedirects(
+    Uri uri, {
+    required Map<String, String> headers,
+    required String body,
+    Duration timeout = const Duration(seconds: 12),
+    int maxHops = 3,
+  }) async {
+    var currentUri = uri;
+    late http.Response res;
+    for (int hop = 0; hop <= maxHops; hop++) {
+      res = await _client
+          .post(currentUri, headers: headers, body: body)
+          .timeout(timeout);
+      final isRedirect = res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308;
+      if (!isRedirect || hop == maxHops) {
+        return res;
+      }
+      String? location;
+      for (final entry in res.headers.entries) {
+        if (entry.key.toLowerCase() == 'location') {
+          location = entry.value.trim();
+          break;
+        }
+      }
+      if (location == null || location.isEmpty) {
+        return res;
+      }
+      currentUri = currentUri.resolve(location);
+    }
+    return res;
+  }
 
   Future<List<MangaSummary>> browse({
     String category = 'latest', // 'latest', 'popular', 'trending', 'recent', 'follows'
@@ -100,17 +135,15 @@ class MangaBallService {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return [];
     try {
-      final res = await _client
-          .post(
-            Uri.parse('$apiBase/title/search'),
-            headers: _postHeaders,
-            body: jsonEncode({
-              'keyword': trimmed,
-              'page': page,
-              'limit': 28,
-            }),
-          )
-          .timeout(const Duration(seconds: 12));
+      final res = await _postWithRedirects(
+        Uri.parse('$apiBase/title/search'),
+        headers: _postHeaders,
+        body: jsonEncode({
+          'keyword': trimmed,
+          'page': page,
+          'limit': 28,
+        }),
+      );
       if (res.statusCode != 200) {
         lastError = 'MangaBall returned HTTP ${res.statusCode}. Please try again.';
         debugPrint('[MangaBall] search HTTP ${res.statusCode}');
@@ -125,8 +158,13 @@ class MangaBallService {
         includeNsfw: includeNsfw,
       );
       if (byAuthor) {
+        final allAliases = <String>[
+          trimmed,
+          for (final a in aliasQueries)
+            if (a.trim().isNotEmpty) a.trim(),
+        ];
         final authorMatched = parsed
-            .where((m) => MangaDeduplicator.authorMatchesQuery(trimmed, m.authors))
+            .where((m) => MangaDeduplicator.authorMatchesAnyAlias(allAliases, m.authors))
             .toList();
         return _enrichCovers(authorMatched, includeNsfw: includeNsfw);
       }
@@ -438,13 +476,12 @@ class MangaBallService {
         _client
             .get(Uri.parse('$apiBase/title/${summary.id}'), headers: standardHeaders)
             .timeout(const Duration(seconds: 12)),
-        _client
-            .post(
-              Uri.parse('$apiBase/chapter/chapter-listing-by-title-id'),
-              headers: _postHeaders,
-              body: jsonEncode({'title_id': summary.id, 'lang': 'en'}),
-            )
-            .timeout(const Duration(seconds: 20)),
+        _postWithRedirects(
+          Uri.parse('$apiBase/chapter/chapter-listing-by-title-id'),
+          headers: _postHeaders,
+          body: jsonEncode({'title_id': summary.id, 'lang': 'en'}),
+          timeout: const Duration(seconds: 20),
+        ),
       ]);
 
       Map<String, dynamic>? detailMap;
@@ -655,6 +692,7 @@ class MangaBallService {
           lower.contains('/flags/') ||
           lower.contains('/groups/') ||
           lower.contains('mangaball.net/storage/') ||
+          lower.contains('mangaball.com/storage/') ||
           lower.contains('bulbasaur.poke-black-and-white.net')) {
         continue;
       }

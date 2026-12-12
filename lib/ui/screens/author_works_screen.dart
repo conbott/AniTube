@@ -87,11 +87,29 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
         (origin == 'mangakatana' || directUrl.toLowerCase().contains('mangakatana.'));
 
     try {
+      final staffLookup = await _aniList
+          .fetchStaffByName(queryAuthor, includeNsfw: includeNsfw)
+          .catchError((_) => null);
+
+      final authorAliases = <String>{
+        queryAuthor,
+        widget.authorName.trim(),
+        ...?staffLookup?.allNameAliases,
+      }.where((s) => s.isNotEmpty).toList();
+
+      final verifiedTitleKeys = <String>{
+        for (final t in staffLookup?.mediaTitles ?? const <String>[])
+          MangaDeduplicator.normalizeTitle(t),
+      }.where((k) => k.length >= 4).toSet();
+
+      final alItems = staffLookup?.works ?? const <MangaSummary>[];
+
       final Future<List<MangaSummary>> xcomicFuture = (isXComicOrigin && directUrl.isNotEmpty)
           ? _xcomic
               .fetchAuthorWorksByUrl(
                 directUrl,
                 authorName: widget.authorName,
+                aliasQueries: authorAliases,
                 includeNsfw: includeNsfw,
               )
               .catchError((_) => const <MangaSummary>[])
@@ -99,6 +117,8 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
               .searchManga(
                 queryAuthor,
                 byAuthor: true,
+                aliasQueries: authorAliases,
+                verifiedTitleKeys: verifiedTitleKeys,
                 includeNsfw: includeNsfw,
               )
               .catchError((_) => const <MangaSummary>[]);
@@ -110,45 +130,71 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
                   .fetchAuthorWorksByUrl(
                     directUrl,
                     authorName: queryAuthor,
+                    aliasQueries: authorAliases,
                     includeNsfw: includeNsfw,
                   )
                   .catchError((_) => const <MangaSummary>[])
               : _mk
-                  .searchManga(queryAuthor, byAuthor: true, includeNsfw: includeNsfw)
+                  .searchManga(
+                    queryAuthor,
+                    byAuthor: true,
+                    aliasQueries: authorAliases,
+                    includeNsfw: includeNsfw,
+                  )
                   .catchError((_) => const <MangaSummary>[]));
 
       final Future<List<MangaSummary>> mbFuture = (isXComicOrigin && directUrl.isNotEmpty)
           ? Future.value(const <MangaSummary>[])
           : _mb
-              .searchManga(queryAuthor, byAuthor: true, includeNsfw: includeNsfw)
+              .searchManga(
+                queryAuthor,
+                byAuthor: true,
+                aliasQueries: authorAliases,
+                includeNsfw: includeNsfw,
+              )
               .catchError((_) => const <MangaSummary>[]);
 
       final results = await Future.wait([
         xcomicFuture,
-        _aniList
-            .searchMangaByAuthorWorks(queryAuthor, includeNsfw: includeNsfw)
-            .catchError((_) => const <MangaSummary>[]),
         _md
-            .searchMangaByAuthor(queryAuthor, includeNsfw: includeNsfw)
+            .searchMangaByAuthor(
+              queryAuthor,
+              includeNsfw: includeNsfw,
+              aliasVariants: authorAliases,
+            )
             .catchError((_) => const <MangaSummary>[]),
         mkFuture,
         mbFuture,
       ]);
 
-      final xcomicItems = results[0];
-      // Defensively enforce strict author agreement on external AniList / MangaDex / scraper hits.
-      final alItems = results[1]
-          .where((m) =>
-              m.authors.isEmpty ||
-              MangaDeduplicator.authorMatchesQuery(queryAuthor, m.authors))
+      bool matchesVerifiedTitle(MangaSummary item) =>
+          verifiedTitleKeys.isNotEmpty &&
+          MangaDeduplicator.aliasKeysFor(item)
+              .any((k) => k.length >= 4 && verifiedTitleKeys.contains(k));
+
+      bool acceptScraperItem(MangaSummary item, {required bool verifiedEndpoint}) {
+        if (verifiedEndpoint) return true;
+        if (item.authors.isNotEmpty &&
+            MangaDeduplicator.authorMatchesAnyAlias(authorAliases, item.authors)) {
+          return true;
+        }
+        return matchesVerifiedTitle(item);
+      }
+
+      final xcomicItems = results[0]
+          .where((m) => acceptScraperItem(
+                m,
+                verifiedEndpoint: isXComicOrigin && directUrl.isNotEmpty,
+              ))
           .toList();
-      final mdItems = results[2]
-          .where((m) =>
-              m.authors.isEmpty ||
-              MangaDeduplicator.authorMatchesQuery(queryAuthor, m.authors))
+      // MangaDex resolved via verified author/artist UUIDs; also accept alias matches.
+      final mdItems = results[1];
+      final mkItems = results[2]
+          .where((m) => acceptScraperItem(m, verifiedEndpoint: isMkAuthorUrl))
           .toList();
-      final mkItems = results[3];
-      final mbItems = results[4];
+      final mbItems = results[3]
+          .where((m) => acceptScraperItem(m, verifiedEndpoint: false))
+          .toList();
 
       debugPrint('[AuthorSearch] xcomic: ${xcomicItems.length} items');
       debugPrint('[AuthorSearch] anilist: ${alItems.length} items');

@@ -135,40 +135,120 @@ class MangaDeduplicator {
     return score;
   }
 
-  /// Normalizes author names across spacing/script differences (e.g. `"StanLee"` vs `"Stan Lee"`).
-  static String normalizeAuthor(String raw) =>
-      raw.toLowerCase().replaceAll(_nonAlphaNumUnicodeRx, '');
+  /// Folds Latin diacritics and common Japanese romanization variants
+  /// (`shi/si`, `chi/ti`, `tsu/tu`, `fu/hu`, `ji/zi`, `ou/oo->o`, `uu->u`, etc.).
+  static String foldAuthorRomanization(String input) {
+    final lower = _foldDiacritics(input.toLowerCase())
+        .replaceAll(RegExp(r'[ñ]'), 'n')
+        .replaceAll(RegExp(r'[ç]'), 'c');
+    // Fold long vowels before digraph consonant folds so e.g. `shou` -> `syo`
+    // and `shuu` -> `syu` stay consistent with `syo` / `syu`.
+    return lower
+        .replaceAll('ou', 'o')
+        .replaceAll('oo', 'o')
+        .replaceAll('uu', 'u')
+        .replaceAll('sha', 'sya')
+        .replaceAll('shu', 'syu')
+        .replaceAll('sho', 'syo')
+        .replaceAll('cha', 'tya')
+        .replaceAll('chu', 'tyu')
+        .replaceAll('cho', 'tyo')
+        .replaceAll('shi', 'si')
+        .replaceAll('chi', 'ti')
+        .replaceAll('tsu', 'tu')
+        .replaceAll('fu', 'hu')
+        .replaceAll('ji', 'zi');
+  }
 
-  static bool authorMatchesQuery(String query, Iterable<String> candidates) {
-    final qNorm = normalizeAuthor(query);
-    if (qNorm.isEmpty) return false;
+  /// Normalizes author names across spacing, punctuation, bracketed qualifiers,
+  /// and romanization differences (e.g. `"StanLee"` vs `"Stan Lee"`,
+  /// `"Nishio Ishin"` vs `"NISIOISIN"` vs `"Nisio Isin"`).
+  static String normalizeAuthor(String raw) {
+    final cleaned = cleanDisplayTitle(raw);
+    return foldAuthorRomanization(cleaned).replaceAll(_nonAlphaNumUnicodeRx, '');
+  }
 
-    final qTokens = query
+  static List<String> _tokenizeAuthor(String raw) {
+    final cleaned = cleanDisplayTitle(raw)
         .replaceAllMapped(RegExp(r'([a-z0-9])([A-Z])'), (m) => '${m[1]} ${m[2]}')
-        .toLowerCase()
+        .replaceAll(RegExp(r"['’`]+"), '');
+    return foldAuthorRomanization(cleaned)
         .split(RegExp(r'[^\p{L}\p{N}]+', unicode: true))
-        .where((t) => t.length >= 2)
-        .toSet();
+        .where((t) => t.isNotEmpty)
+        .toList();
+  }
 
-    for (final raw in candidates) {
-      final cNorm = normalizeAuthor(raw);
-      if (cNorm.isEmpty) continue;
-      if (cNorm == qNorm) return true;
-      if (qNorm.length >= 4 &&
-          (cNorm.contains(qNorm) || qNorm.contains(cNorm))) {
-        return true;
-      }
-      if (qTokens.length >= 2) {
-        final cTokens = raw
-            .toLowerCase()
-            .split(RegExp(r'[^\p{L}\p{N}]+', unicode: true))
-            .where((t) => t.length >= 2)
-            .toSet();
-        if (cTokens.containsAll(qTokens)) return true;
+  static bool _canPartitionIntoTokens(String joined, List<String> remainingTokens) {
+    if (remainingTokens.isEmpty) return joined.isEmpty;
+    for (int i = 0; i < remainingTokens.length; i++) {
+      final tok = remainingTokens[i];
+      if (joined.startsWith(tok)) {
+        final next = List<String>.from(remainingTokens)..removeAt(i);
+        if (_canPartitionIntoTokens(joined.substring(tok.length), next)) {
+          return true;
+        }
       }
     }
     return false;
   }
+
+  /// Returns true when any alias in [aliases] matches any candidate in [candidates]
+  /// under romanization folding, punctuation/space insensitivity, and token-order
+  /// agnostic comparison.
+  static bool authorMatchesAnyAlias(
+    Iterable<String> aliases,
+    Iterable<String> candidates,
+  ) {
+    final candidateList = candidates.toList();
+    if (candidateList.isEmpty) return false;
+
+    for (final rawAlias in aliases) {
+      final aNorm = normalizeAuthor(rawAlias);
+      if (aNorm.isEmpty) continue;
+      final aTokens = _tokenizeAuthor(rawAlias).where((t) => t.length >= 2).toSet();
+
+      for (final rawCandidate in candidateList) {
+        final cNorm = normalizeAuthor(rawCandidate);
+        if (cNorm.isEmpty) continue;
+        if (cNorm == aNorm) return true;
+
+        if (aNorm.length >= 6 &&
+            (cNorm.contains(aNorm) || (cNorm.length >= 6 && aNorm.contains(cNorm)))) {
+          return true;
+        }
+
+        final cTokens =
+            _tokenizeAuthor(rawCandidate).where((t) => t.length >= 2).toSet();
+
+        if (aTokens.length >= 2 &&
+            cTokens.length >= 2 &&
+            (cTokens.containsAll(aTokens) || aTokens.containsAll(cTokens))) {
+          return true;
+        }
+
+        // Match joined single-token forms (e.g. "NISIOISIN") against reversed
+        // multi-token forms (e.g. "Ishin Nishio").
+        if (aTokens.length == 1 &&
+            cTokens.length >= 2 &&
+            cTokens.length <= 4 &&
+            aNorm.length == cTokens.fold<int>(0, (s, t) => s + t.length) &&
+            _canPartitionIntoTokens(aNorm, cTokens.toList())) {
+          return true;
+        }
+        if (cTokens.length == 1 &&
+            aTokens.length >= 2 &&
+            aTokens.length <= 4 &&
+            cNorm.length == aTokens.fold<int>(0, (s, t) => s + t.length) &&
+            _canPartitionIntoTokens(cNorm, aTokens.toList())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static bool authorMatchesQuery(String query, Iterable<String> candidates) =>
+      authorMatchesAnyAlias([query], candidates);
 
   static bool _authorsCompatible(MangaSummary a, MangaSummary b) {
     if (a.authors.isEmpty || b.authors.isEmpty) return true;

@@ -6,6 +6,8 @@ import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
+import '../../providers/bookmark_provider.dart';
+import '../../providers/history_provider.dart';
 import 'storage_service.dart';
 
 /// Appwrite Cloud configuration constants.
@@ -108,6 +110,7 @@ class AppwriteSyncService {
   String? _sessionCookie;
   String? _cachedUserId;
   bool _didInitialPullThisSession = false;
+  Future<bool>? _inFlightSync;
 
   bool get isInitialized =>
       _activeEndpoint != null &&
@@ -536,12 +539,42 @@ class AppwriteSyncService {
     }
   }
 
-  /// Two-way non-destructive JSON backup merge stored under user-private Appwrite document.
-  /// Avoids redundant `GET /account`, skips network calls when local state matches the
-  /// last synced signature, and skips `PATCH` uploads when remote state already matches.
-  Future<bool> syncBackupNow(
+  /// Shared two-way bidirectional sync against Appwrite Cloud:
+  /// pull remote state -> merge per-item with local state -> persist merged state
+  /// locally and refresh Providers immediately -> push back to cloud only if
+  /// merged state differs from remote.
+  Future<bool> syncBidirectional(
     StorageService storage, {
     bool force = false,
+    BookmarkProvider? bookmarkProvider,
+    HistoryProvider? historyProvider,
+    VoidCallback? onMerged,
+  }) {
+    final active = _inFlightSync;
+    if (active != null) return active;
+
+    final future = _runSyncBidirectional(
+      storage,
+      force: force,
+      bookmarkProvider: bookmarkProvider,
+      historyProvider: historyProvider,
+      onMerged: onMerged,
+    );
+    _inFlightSync = future;
+    future.whenComplete(() {
+      if (identical(_inFlightSync, future)) {
+        _inFlightSync = null;
+      }
+    });
+    return future;
+  }
+
+  Future<bool> _runSyncBidirectional(
+    StorageService storage, {
+    bool force = false,
+    BookmarkProvider? bookmarkProvider,
+    HistoryProvider? historyProvider,
+    VoidCallback? onMerged,
   }) async {
     if (!isInitialized) return false;
     try {
@@ -568,7 +601,7 @@ class AppwriteSyncService {
       );
 
       bool docExists = false;
-      String? remotePayloadSig;
+      String? remoteExactSig;
       try {
         var getRes = await _client
             .get(docUrl, headers: _headers())
@@ -586,7 +619,8 @@ class AppwriteSyncService {
           if (docJson is Map) {
             final payload = (docJson['backupJson'] ?? '').toString();
             if (payload.trim().isNotEmpty) {
-              remotePayloadSig = StorageService.computeSyncStateSignatureForJson(payload);
+              remoteExactSig =
+                  StorageService.computeExactSyncStateSignatureForJson(payload);
               await storage.mergeBackupJson(payload);
             }
           }
@@ -595,14 +629,22 @@ class AppwriteSyncService {
         docExists = false;
       }
 
+      // Refresh live Providers immediately after persisting merged state locally.
+      bookmarkProvider?.reload();
+      historyProvider?.reload();
+      onMerged?.call();
+
       final mergedSig = storage.computeSyncStateSignature();
+      final mergedExactSig = storage.computeExactSyncStateSignature();
       _didInitialPullThisSession = true;
 
       // Skip PATCH write completely when Appwrite already holds this exact merged state.
-      if (docExists && remotePayloadSig != null && remotePayloadSig == mergedSig) {
+      if (docExists &&
+          remoteExactSig != null &&
+          remoteExactSig == mergedExactSig) {
         await storage.saveLastSyncedCloudSignature(mergedSig);
         final updated = storage.loadProfile().copyWith(
-              lastCloudSyncIso: DateTime.now().toIso8601String(),
+              lastCloudSyncIso: DateTime.now().toUtc().toIso8601String(),
             );
         await storage.saveProfile(updated);
         return true;
@@ -611,7 +653,7 @@ class AppwriteSyncService {
       final mergedJson = storage.exportCloudBackupJson();
       final dataMap = {
         'backupJson': mergedJson,
-        'updatedAt': DateTime.now().toIso8601String(),
+        'updatedAt': DateTime.now().toUtc().toIso8601String(),
       };
       final perms = [
         'read("user:$docId")',
@@ -654,7 +696,7 @@ class AppwriteSyncService {
 
       await storage.saveLastSyncedCloudSignature(mergedSig);
       final updated = storage.loadProfile().copyWith(
-            lastCloudSyncIso: DateTime.now().toIso8601String(),
+            lastCloudSyncIso: DateTime.now().toUtc().toIso8601String(),
           );
       await storage.saveProfile(updated);
       return true;
@@ -662,6 +704,22 @@ class AppwriteSyncService {
       return false;
     }
   }
+
+  /// Backward-compatible alias routed through [syncBidirectional].
+  Future<bool> syncBackupNow(
+    StorageService storage, {
+    bool force = false,
+    BookmarkProvider? bookmarkProvider,
+    HistoryProvider? historyProvider,
+    VoidCallback? onMerged,
+  }) =>
+      syncBidirectional(
+        storage,
+        force: force,
+        bookmarkProvider: bookmarkProvider,
+        historyProvider: historyProvider,
+        onMerged: onMerged,
+      );
 
   /// Clears active Appwrite session so the Google account chooser appears on next login.
   Future<void> signOut() async {

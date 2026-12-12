@@ -1984,7 +1984,7 @@ void main() {
 
         // Batch cover enrichment populates blocked-CDN covers via AniList
         final enrichMockClient = MockClient((req) async {
-          if (req.url.host == 'mangaball.com') {
+          if (req.url.host == 'mangaball.net') {
             return http.Response(
               jsonEncode({
                 'data': [
@@ -2363,7 +2363,7 @@ void main() {
           id: '5336',
           title: 'How to Eat Life',
           coverImage: '',
-          url: 'https://mangaball.com/title-detail/5336',
+          url: 'https://mangaball.net/title-detail/5336',
           source: 'mangaball',
         );
         final parsedDetail = MangaBallService.parseDetailJson(
@@ -4203,7 +4203,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
 
       final mockClient = MockClient((req) async {
         final url = req.url.toString();
-        if (url == 'https://mangaball.com/api/v1/title/197') {
+        if (url == 'https://mangaball.net/api/v1/title/197') {
           return http.Response(
             jsonEncode({
               'data': {
@@ -4221,7 +4221,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
             200,
           );
         }
-        if (url == 'https://mangaball.com/api/v1/chapter/chapter-listing-by-title-id') {
+        if (url == 'https://mangaball.net/api/v1/chapter/chapter-listing-by-title-id') {
           return http.Response(
             jsonEncode({
               'data': [
@@ -4263,7 +4263,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
       const mbSummary = MangaSummary(
         id: '197',
         title: 'Kaguya-sama: Love is War',
-        url: 'https://mangaball.com/title-detail/197',
+        url: 'https://mangaball.net/title-detail/197',
         coverImage: '',
         status: 'Completed',
         source: 'mangaball',
@@ -4330,16 +4330,16 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
 
       // Sparse MangaBall chapters starting at 10.5 or jumping 61 -> 142 should trigger merge
       final sparseInochi = [
-        const MangaChapter(title: 'Ch. 19.2', url: 'https://mangaball.com/chapter-detail/192/', chapterNumber: 19.2),
-        const MangaChapter(title: 'Ch. 10.5', url: 'https://mangaball.com/chapter-detail/105/', chapterNumber: 10.5),
+        const MangaChapter(title: 'Ch. 19.2', url: 'https://mangaball.net/chapter-detail/192/', chapterNumber: 19.2),
+        const MangaChapter(title: 'Ch. 10.5', url: 'https://mangaball.net/chapter-detail/105/', chapterNumber: 10.5),
       ];
       expect(MangaChapterMerger.isChapterListIncomplete(sparseInochi), isTrue);
 
       final merged = MangaChapterMerger.mergeChapters(sparseInochi, mgekoChapters);
       expect(merged.length, equals(3));
       expect(merged.map((c) => c.url).toList(), equals([
-        'https://mangaball.com/chapter-detail/192/',
-        'https://mangaball.com/chapter-detail/105/',
+        'https://mangaball.net/chapter-detail/192/',
+        'https://mangaball.net/chapter-detail/105/',
         'https://www.mgeko.cc/reader/en/inochi-no-tabekata-chapter-1-eng-li/',
       ]));
 
@@ -4359,7 +4359,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
 
       final mockClient = MockClient((request) async {
         final url = request.url.toString();
-        if (url.contains('mangaball.com/title-detail/inochi')) {
+        if (url.contains('mangaball.net/title-detail/inochi')) {
           return http.Response('<meta name="csrf-token" content="tok123"><div data-title-id="68515499702284f834178386"><h1>Inochi no Tabekata</h1></div>', 200);
         }
         if (url.contains('chapter-listing-by-title-id')) {
@@ -4369,19 +4369,19 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
               {
                 'number_float': 19.2,
                 'translations': [
-                  {'id': 'mb192', 'name': 'Ch. 19.2', 'url': 'https://mangaball.com/chapter-detail/mb192/', 'language': 'en', 'storage': 'cdn_2', 'date': '2026-11-27'}
+                  {'id': 'mb192', 'name': 'Ch. 19.2', 'url': 'https://mangaball.net/chapter-detail/mb192/', 'language': 'en', 'storage': 'cdn_2', 'date': '2026-11-27'}
                 ],
               },
               {
                 'number_float': 10.5,
                 'translations': [
-                  {'id': 'mb105', 'name': 'Ch. 10.5', 'url': 'https://mangaball.com/chapter-detail/mb105/', 'language': 'en', 'storage': 'cdn_2', 'date': '2026-07-29'}
+                  {'id': 'mb105', 'name': 'Ch. 10.5', 'url': 'https://mangaball.net/chapter-detail/mb105/', 'language': 'en', 'storage': 'cdn_2', 'date': '2026-07-29'}
                 ],
               },
               {
                 'number_float': 1.0,
                 'translations': [
-                  {'id': 'mb1', 'name': 'Ch. 1', 'url': 'https://mangaball.com/chapter-detail/mb1/', 'language': 'en', 'storage': 'cdn_1', 'date': '2025-01-01'}
+                  {'id': 'mb1', 'name': 'Ch. 1', 'url': 'https://mangaball.net/chapter-detail/mb1/', 'language': 'en', 'storage': 'cdn_1', 'date': '2025-01-01'}
                 ],
               },
             ],
@@ -4394,7 +4394,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
       const mbSummary = MangaSummary(
         id: '68515499702284f834178386',
         title: 'Inochi no Tabekata',
-        url: 'https://mangaball.com/title-detail/inochi-68515499702284f834178386',
+        url: 'https://mangaball.net/title-detail/inochi-68515499702284f834178386',
         coverImage: '',
         status: 'Ongoing',
         source: 'mangaball',
@@ -4529,7 +4529,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
 
       final mockClient = MockClient((request) async {
         final url = request.url.toString();
-        if (url.contains('mangaball.com/title-detail/genshin')) {
+        if (url.contains('mangaball.net/title-detail/genshin')) {
           return http.Response('<meta name="csrf-token" content="tok1"><div data-title-id="685270e56908629fc2c824f8"><h1>Genshin Impact</h1></div>', 200);
         }
         if (url.contains('chapter-listing-by-title-id')) {
@@ -4557,7 +4557,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
       const mbSummary = MangaSummary(
         id: '685270e56908629fc2c824f8',
         title: 'Genshin Impact',
-        url: 'https://mangaball.com/title-detail/genshin-impact-685270e56908629fc2c824f8',
+        url: 'https://mangaball.net/title-detail/genshin-impact-685270e56908629fc2c824f8',
         coverImage: '',
         status: 'Ongoing',
         source: 'mangaball',
@@ -4594,7 +4594,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
       const summary = MangaSummary(
         id: 't1',
         title: 'Test Title',
-        url: 'https://mangaball.com/title-detail/t1',
+        url: 'https://mangaball.net/title-detail/t1',
         coverImage: '',
         source: 'mangaball',
       );
@@ -4618,7 +4618,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
 
       final mockClient = MockClient((request) async {
         final url = request.url.toString();
-        if (url.contains('api.mangaball.com/api/v1/title/or1')) {
+        if (url.contains('api.mangaball.net/api/v1/title/or1')) {
           return http.Response(jsonEncode({'code': 200, 'status': 'success', 'data': {'id': 'or1', 'name': 'Omniscient Reader'}}), 200);
         }
         if (url.contains('chapter-listing-by-title-id')) {
@@ -4651,7 +4651,7 @@ https://cdn.vmpx.online/hls2/720p/index.m3u8
       const mbSummary = MangaSummary(
         id: 'or1',
         title: 'Omniscient Reader',
-        url: 'https://mangaball.com/title-detail/or1',
+        url: 'https://mangaball.net/title-detail/or1',
         coverImage: '',
         status: 'Ongoing',
         source: 'mangaball',

@@ -5,17 +5,30 @@ import '../core/services/doh_http_client.dart';
 import '../core/services/google_sync_service.dart';
 import '../core/services/storage_service.dart';
 import '../core/services/tracker_sync_service.dart';
+import 'bookmark_provider.dart';
+import 'history_provider.dart';
 
 class SettingsProvider with ChangeNotifier {
   final StorageService _storage;
   late final GoogleSyncService _syncService;
   late UserProfile _profile;
   bool _isSyncing = false;
+  BookmarkProvider? _bookmarkProvider;
+  HistoryProvider? _historyProvider;
 
-  SettingsProvider(this._storage) {
+  SettingsProvider(this._storage, {GoogleSyncService? syncService}) {
     _profile = _storage.loadProfile();
     DohHttpClient.useDnsOverHttps = _profile.useDnsOverHttps;
-    _syncService = GoogleSyncService(_storage);
+    _syncService = syncService ?? GoogleSyncService(_storage);
+  }
+
+  void attachSyncProviders({
+    BookmarkProvider? bookmarks,
+    HistoryProvider? history,
+  }) {
+    if (bookmarks != null) _bookmarkProvider = bookmarks;
+    if (history != null) _historyProvider = history;
+    GoogleSyncService.attachProviders(bookmarks: bookmarks, history: history);
   }
 
   UserProfile get profile => _profile;
@@ -145,7 +158,11 @@ class SettingsProvider with ChangeNotifier {
           googleRefreshToken: result.refreshToken,
         );
         await _storage.saveProfile(_profile);
-        await _syncService.syncNow();
+        await _syncService.syncBidirectional(
+          force: true,
+          bookmarkProvider: _bookmarkProvider,
+          historyProvider: _historyProvider,
+        );
         _profile = _storage.loadProfile();
         return true;
       }
@@ -163,7 +180,11 @@ class SettingsProvider with ChangeNotifier {
         googleRefreshToken: 'appwrite',
       );
       await _storage.saveProfile(_profile);
-      await _syncService.syncNow();
+      await _syncService.syncBidirectional(
+        force: true,
+        bookmarkProvider: _bookmarkProvider,
+        historyProvider: _historyProvider,
+      );
       _profile = _storage.loadProfile();
       return true;
     } finally {
@@ -194,7 +215,11 @@ class SettingsProvider with ChangeNotifier {
         googleRefreshToken: 'appwrite',
       );
       await _storage.saveProfile(_profile);
-      await _syncService.syncNow();
+      await _syncService.syncBidirectional(
+        force: true,
+        bookmarkProvider: _bookmarkProvider,
+        historyProvider: _historyProvider,
+      );
       _profile = _storage.loadProfile();
       return true;
     } finally {
@@ -204,7 +229,11 @@ class SettingsProvider with ChangeNotifier {
   }
 
   /// Applies active Appwrite session user into profile state.
-  Future<void> handleAppwriteSession(String? email, String? displayName) async {
+  Future<void> handleAppwriteSession(
+    String? email,
+    String? displayName, {
+    bool triggerSync = true,
+  }) async {
     if (email == null || email.trim().isEmpty) return;
     if (_profile.googleEmail == email.trim() && _profile.googleRefreshToken == 'appwrite') {
       return;
@@ -216,9 +245,15 @@ class SettingsProvider with ChangeNotifier {
     );
     notifyListeners();
     await _storage.saveProfile(_profile);
-    await _syncService.syncNow();
-    _profile = _storage.loadProfile();
-    notifyListeners();
+    if (triggerSync) {
+      await _syncService.syncBidirectional(
+        force: true,
+        bookmarkProvider: _bookmarkProvider,
+        historyProvider: _historyProvider,
+      );
+      _profile = _storage.loadProfile();
+      notifyListeners();
+    }
   }
 
   Future<void> saveAppwriteConfig({
@@ -241,6 +276,7 @@ class SettingsProvider with ChangeNotifier {
 
   Future<void> signOutGoogle() async {
     await AppwriteSyncService.instance.signOut();
+    GoogleSyncService.resetSessionSyncState();
     _profile = _profile.copyWith(clearGoogleAccount: true);
     notifyListeners();
     await _storage.saveProfile(_profile);
@@ -372,12 +408,20 @@ class SettingsProvider with ChangeNotifier {
     updateProfile(defaultMangaProvider: provider);
   }
 
-  Future<bool> syncCloudNow() async {
+  Future<bool> syncCloudBidirectional({
+    bool force = false,
+    BookmarkProvider? bookmarkProvider,
+    HistoryProvider? historyProvider,
+  }) async {
     if (_isSyncing) return false;
     _isSyncing = true;
     notifyListeners();
     try {
-      final ok = await _syncService.syncNow(force: true);
+      final ok = await _syncService.syncBidirectional(
+        force: force,
+        bookmarkProvider: bookmarkProvider ?? _bookmarkProvider,
+        historyProvider: historyProvider ?? _historyProvider,
+      );
       _profile = _storage.loadProfile();
       return ok;
     } finally {
@@ -385,6 +429,8 @@ class SettingsProvider with ChangeNotifier {
       notifyListeners();
     }
   }
+
+  Future<bool> syncCloudNow() => syncCloudBidirectional(force: true);
 
   void setDefaultProvider(String provider) {
     updateProfile(defaultProvider: provider);

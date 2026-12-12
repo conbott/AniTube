@@ -80,7 +80,7 @@ class HistoryProvider with ChangeNotifier {
       category: category,
       mediaSlug: mediaSlug ?? prev?.mediaSlug,
       mediaFormat: mediaFormat.isNotEmpty ? mediaFormat : (prev?.mediaFormat ?? 'TV'),
-      updatedAt: DateTime.now(),
+      updatedAt: DateTime.now().toUtc(),
     );
 
     _history.removeWhere((h) => h.animeId == animeId);
@@ -166,7 +166,7 @@ class HistoryProvider with ChangeNotifier {
       volumeTitle: volumeTitle,
       pageIndex: pageIndex,
       totalPages: totalPages,
-      updatedAt: DateTime.now(),
+      updatedAt: DateTime.now().toUtc(),
     );
 
     final chapterChanged = prev == null ||
