@@ -18,8 +18,14 @@ class SettingsProvider with ChangeNotifier {
 
   SettingsProvider(this._storage, {GoogleSyncService? syncService}) {
     _profile = _storage.loadProfile();
-    DohHttpClient.useDnsOverHttps = _profile.useDnsOverHttps;
+    DohHttpClient.setEnabled(_profile.useDnsOverHttps);
     _syncService = syncService ?? GoogleSyncService(_storage);
+  }
+
+  void reload() {
+    _profile = _storage.loadProfile();
+    DohHttpClient.setEnabled(_profile.useDnsOverHttps);
+    notifyListeners();
   }
 
   void attachSyncProviders({
@@ -127,7 +133,10 @@ class SettingsProvider with ChangeNotifier {
       clearCustomSyncDir: clearCustomSyncDir,
       clearGoogleAccount: clearGoogleAccount,
     );
-    DohHttpClient.useDnsOverHttps = _profile.useDnsOverHttps;
+    DohHttpClient.setEnabled(_profile.useDnsOverHttps);
+    if (useDnsOverHttps != null) {
+      DohHttpClient.resetAll(clearDns: true);
+    }
     notifyListeners();
     await _storage.saveProfile(_profile);
     _syncService.scheduleAutoSync();
@@ -164,6 +173,7 @@ class SettingsProvider with ChangeNotifier {
           historyProvider: _historyProvider,
         );
         _profile = _storage.loadProfile();
+        DohHttpClient.setEnabled(_profile.useDnsOverHttps);
         return true;
       }
 
@@ -186,6 +196,7 @@ class SettingsProvider with ChangeNotifier {
         historyProvider: _historyProvider,
       );
       _profile = _storage.loadProfile();
+      DohHttpClient.setEnabled(_profile.useDnsOverHttps);
       return true;
     } finally {
       _isSyncing = false;
@@ -221,6 +232,7 @@ class SettingsProvider with ChangeNotifier {
         historyProvider: _historyProvider,
       );
       _profile = _storage.loadProfile();
+      DohHttpClient.setEnabled(_profile.useDnsOverHttps);
       return true;
     } finally {
       _isSyncing = false;
@@ -423,6 +435,7 @@ class SettingsProvider with ChangeNotifier {
         historyProvider: historyProvider ?? _historyProvider,
       );
       _profile = _storage.loadProfile();
+      DohHttpClient.setEnabled(_profile.useDnsOverHttps);
       return ok;
     } finally {
       _isSyncing = false;
@@ -453,6 +466,7 @@ class SettingsProvider with ChangeNotifier {
     await updateProfile(customSyncDir: clean);
     final ok = await _syncService.syncCustomFolderNow();
     _profile = _storage.loadProfile();
+    DohHttpClient.setEnabled(_profile.useDnsOverHttps);
     notifyListeners();
     return ok;
   }
@@ -485,7 +499,8 @@ class SettingsProvider with ChangeNotifier {
     final ok = await _storage.importBackupJson(rawJson);
     if (ok) {
       _profile = _storage.loadProfile();
-      DohHttpClient.useDnsOverHttps = _profile.useDnsOverHttps;
+      DohHttpClient.setEnabled(_profile.useDnsOverHttps);
+      DohHttpClient.resetAll(clearDns: true);
       notifyListeners();
     }
     return ok;

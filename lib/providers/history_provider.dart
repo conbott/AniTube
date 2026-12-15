@@ -9,12 +9,14 @@ class HistoryProvider with ChangeNotifier {
   late final GoogleSyncService _sync;
   List<WatchHistoryItem> _history = [];
   List<ReadHistoryItem> _readHistory = [];
+  Map<String, Set<String>> _readChaptersMap = {};
   int _totalWatchedSeconds = 0;
 
   HistoryProvider(this._storage) {
     _sync = GoogleSyncService(_storage);
     _history = _storage.loadHistory();
     _readHistory = _storage.loadReadHistory();
+    _readChaptersMap = _storage.loadReadChaptersMap();
     _totalWatchedSeconds = _storage.loadTotalWatchedSeconds();
     if (_totalWatchedSeconds == 0 && _history.isNotEmpty) {
       final seed = _history.fold<int>(0, (sum, h) => sum + (h.positionMs ~/ 1000));
@@ -176,11 +178,72 @@ class HistoryProvider with ChangeNotifier {
 
     _readHistory.removeWhere((h) => h.historyKey == key);
     _readHistory.insert(0, item);
+
+    final chapterMarkers = _readChaptersMap.putIfAbsent(key, () => <String>{});
+    var markersChanged = false;
+    if (chapterId.trim().isNotEmpty && chapterMarkers.add(chapterId.trim())) {
+      markersChanged = true;
+    }
+    if (chapterNumber > 0) {
+      final numKey = 'num:${(chapterNumber * 100).round()}';
+      if (chapterMarkers.add(numKey)) {
+        markersChanged = true;
+      }
+    }
+
     notifyListeners();
     await _storage.saveReadHistory(_readHistory);
+    if (markersChanged) {
+      await _storage.saveReadChaptersMap(_readChaptersMap);
+    }
     if (chapterChanged) {
       _sync.scheduleAutoSync();
     }
+  }
+
+  /// Returns true if a specific chapter has been opened/read for the given series.
+  bool isChapterRead({
+    required String source,
+    required String seriesId,
+    String fallbackTitle = '',
+    String chapterId = '',
+    String chapterUrl = '',
+    double chapterNumber = 0.0,
+  }) {
+    final key = ReadHistoryItem.makeKey(source, seriesId, fallbackTitle: fallbackTitle);
+    final markers = <String>{
+      ...?_readChaptersMap[key],
+    };
+    if (fallbackTitle.trim().isNotEmpty) {
+      final normTitle = fallbackTitle.trim().toLowerCase();
+      for (final h in _readHistory) {
+        if (h.title.trim().toLowerCase() == normTitle) {
+          markers.addAll(_readChaptersMap[h.historyKey] ?? const <String>{});
+        }
+      }
+    }
+    if (chapterId.trim().isNotEmpty && markers.contains(chapterId.trim())) {
+      return true;
+    }
+    if (chapterUrl.trim().isNotEmpty && markers.contains(chapterUrl.trim())) {
+      return true;
+    }
+    if (chapterNumber > 0 && markers.contains('num:${(chapterNumber * 100).round()}')) {
+      return true;
+    }
+    final lastRead = getLastReadForSeries(source, seriesId, fallbackTitle: fallbackTitle);
+    if (lastRead != null) {
+      if (lastRead.chapterId.isNotEmpty &&
+          (lastRead.chapterId == chapterId || lastRead.chapterId == chapterUrl)) {
+        return true;
+      }
+      if (lastRead.chapterNumber > 0 &&
+          chapterNumber > 0 &&
+          (lastRead.chapterNumber * 100).round() == (chapterNumber * 100).round()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<void> removeReadHistoryItem(
@@ -190,14 +253,17 @@ class HistoryProvider with ChangeNotifier {
   }) async {
     final key = ReadHistoryItem.makeKey(source, seriesId, fallbackTitle: fallbackTitle);
     _readHistory.removeWhere((h) => h.historyKey == key);
+    _readChaptersMap.remove(key);
     notifyListeners();
     await _storage.saveReadHistory(_readHistory);
+    await _storage.saveReadChaptersMap(_readChaptersMap);
     await _storage.markReadHistoryDeleted(key);
     _sync.scheduleAutoSync();
   }
 
   Future<void> clearReadHistory() async {
     _readHistory.clear();
+    _readChaptersMap.clear();
     notifyListeners();
     await _storage.saveReadHistory(_readHistory);
     await _storage.markReadHistoryCleared();
@@ -207,6 +273,7 @@ class HistoryProvider with ChangeNotifier {
   void reload() {
     _history = _storage.loadHistory();
     _readHistory = _storage.loadReadHistory();
+    _readChaptersMap = _storage.loadReadChaptersMap();
     _totalWatchedSeconds = _storage.loadTotalWatchedSeconds();
     notifyListeners();
   }

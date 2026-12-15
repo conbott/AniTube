@@ -7,6 +7,7 @@ import '../models/read_history.dart';
 import '../models/watch_history.dart';
 import '../models/user_profile.dart';
 import '../models/downloaded_episode.dart';
+import '../models/downloaded_epub.dart';
 
 class StorageService {
   static const String _keySubscriptions = 'anitube_subscriptions';
@@ -14,8 +15,12 @@ class StorageService {
   static const String _keySeenEpisodes = 'anitube_seen_episodes';
   static const String _keyHistory = 'anitube_history';
   static const String _keyReadHistory = 'anitube_read_history';
+  static const String _keyReadChaptersMap = 'anitube_read_chapters_map';
   static const String _keyProfile = 'anitube_profile';
   static const String _keyDownloads = 'anitube_downloads';
+  static const String _keyDownloadedEpubs = 'anitube_downloaded_epubs';
+  static const String _keyCustomEpubDownloadDir = 'anitube_custom_epub_download_dir';
+  static const String _keyCachedDefaultMovies = 'anitube_cached_default_movies';
   static const String _keyTotalWatchSeconds = 'anitube_total_watch_seconds';
   static const String _keyDeletedHistory = 'anitube_deleted_history';
   static const String _keyHistoryClearedAt = 'anitube_history_cleared_at';
@@ -326,6 +331,59 @@ class StorageService {
     await _prefs.setStringList(_keyDownloads, raw);
   }
 
+  List<DownloadedEpub> loadDownloadedEpubs() {
+    final raw = _prefs.getStringList(_keyDownloadedEpubs) ?? [];
+    return raw
+        .map((item) {
+          try {
+            return DownloadedEpub.fromJson(
+                jsonDecode(item) as Map<String, dynamic>);
+          } catch (_) {
+            return null;
+          }
+        })
+        .whereType<DownloadedEpub>()
+        .toList();
+  }
+
+  Future<void> saveDownloadedEpubs(List<DownloadedEpub> list) async {
+    final raw = list.map((d) => jsonEncode(d.toJson())).toList();
+    await _prefs.setStringList(_keyDownloadedEpubs, raw);
+  }
+
+  String? loadCustomEpubDownloadDir() {
+    final v = _prefs.getString(_keyCustomEpubDownloadDir)?.trim();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  Future<void> saveCustomEpubDownloadDir(String? dirPath) async {
+    final trimmed = dirPath?.trim() ?? '';
+    if (trimmed.isEmpty) {
+      await _prefs.remove(_keyCustomEpubDownloadDir);
+    } else {
+      await _prefs.setString(_keyCustomEpubDownloadDir, trimmed);
+    }
+  }
+
+  List<Anime> loadCachedDefaultMovies() {
+    final raw = _prefs.getStringList(_keyCachedDefaultMovies) ?? const [];
+    return raw
+        .map((item) {
+          try {
+            return Anime.fromJson(jsonDecode(item) as Map<String, dynamic>);
+          } catch (_) {
+            return null;
+          }
+        })
+        .whereType<Anime>()
+        .toList();
+  }
+
+  Future<void> saveCachedDefaultMovies(List<Anime> movies) async {
+    final raw = movies.take(25).map((a) => jsonEncode(a.toJson())).toList();
+    await _prefs.setStringList(_keyCachedDefaultMovies, raw);
+  }
+
   // --- Total Watch Time ---
   int loadTotalWatchedSeconds() {
     return _prefs.getInt(_keyTotalWatchSeconds) ?? 0;
@@ -394,6 +452,40 @@ class StorageService {
       (at ?? DateTime.now()).toUtc().toIso8601String(),
     );
     await _prefs.remove(_keyDeletedReadHistory);
+    await _prefs.remove(_keyReadChaptersMap);
+  }
+
+  Map<String, Set<String>> loadReadChaptersMap() {
+    final raw = _prefs.getString(_keyReadChaptersMap);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final out = <String, Set<String>>{};
+      decoded.forEach((k, v) {
+        if (k.isNotEmpty && v is List) {
+          out[k] = v.map((e) => e.toString()).where((s) => s.isNotEmpty).toSet();
+        }
+      });
+      return out;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveReadChaptersMap(Map<String, Set<String>> map) async {
+    if (map.isEmpty) {
+      await _prefs.remove(_keyReadChaptersMap);
+      return;
+    }
+    final encoded = <String, List<String>>{};
+    map.forEach((k, v) {
+      if (k.isNotEmpty && v.isNotEmpty) {
+        // Keep bounded to last 500 chapter markers per series
+        final list = v.toList();
+        encoded[k] = list.length > 500 ? list.sublist(list.length - 500) : list;
+      }
+    });
+    await _prefs.setString(_keyReadChaptersMap, jsonEncode(encoded));
   }
 
   String? loadLastSyncedCloudSignature() => _prefs.getString(_keyLastSyncedCloudSignature);

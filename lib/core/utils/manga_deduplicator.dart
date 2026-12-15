@@ -212,17 +212,12 @@ class MangaDeduplicator {
         if (cNorm.isEmpty) continue;
         if (cNorm == aNorm) return true;
 
-        if (aNorm.length >= 6 &&
-            (cNorm.contains(aNorm) || (cNorm.length >= 6 && aNorm.contains(cNorm)))) {
-          return true;
-        }
-
         final cTokens =
             _tokenizeAuthor(rawCandidate).where((t) => t.length >= 2).toSet();
 
         if (aTokens.length >= 2 &&
-            cTokens.length >= 2 &&
-            (cTokens.containsAll(aTokens) || aTokens.containsAll(cTokens))) {
+            cTokens.length == aTokens.length &&
+            cTokens.containsAll(aTokens)) {
           return true;
         }
 

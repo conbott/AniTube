@@ -81,10 +81,17 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
     final queryAuthor = _displayAuthorName;
     final origin = (widget.originSource ?? '').trim().toLowerCase();
     final directUrl = widget.authorUrl?.trim() ?? '';
+    final lowerDirect = directUrl.toLowerCase();
     final isXComicOrigin =
-        origin == 'xcomic' || directUrl.toLowerCase().contains('xcomic.');
+        origin == 'xcomic' || lowerDirect.contains('xcomic.');
+    final isXComicAuthorUrl = isXComicOrigin &&
+        directUrl.isNotEmpty &&
+        (lowerDirect.contains('/author/') ||
+            lowerDirect.contains('/writer/') ||
+            (lowerDirect.contains('/search') && lowerDirect.contains('word=')));
     final isMkAuthorUrl = directUrl.isNotEmpty &&
-        (origin == 'mangakatana' || directUrl.toLowerCase().contains('mangakatana.'));
+        (origin == 'mangakatana' || lowerDirect.contains('mangakatana.')) &&
+        lowerDirect.contains('/author/');
 
     try {
       final staffLookup = await _aniList
@@ -104,7 +111,7 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
 
       final alItems = staffLookup?.works ?? const <MangaSummary>[];
 
-      final Future<List<MangaSummary>> xcomicFuture = (isXComicOrigin && directUrl.isNotEmpty)
+      final Future<List<MangaSummary>> xcomicFuture = isXComicAuthorUrl
           ? _xcomic
               .fetchAuthorWorksByUrl(
                 directUrl,
@@ -123,7 +130,7 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
               )
               .catchError((_) => const <MangaSummary>[]);
 
-      final Future<List<MangaSummary>> mkFuture = (isXComicOrigin && directUrl.isNotEmpty)
+      final Future<List<MangaSummary>> mkFuture = isXComicAuthorUrl
           ? Future.value(const <MangaSummary>[])
           : (isMkAuthorUrl
               ? _mk
@@ -143,13 +150,14 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
                   )
                   .catchError((_) => const <MangaSummary>[]));
 
-      final Future<List<MangaSummary>> mbFuture = (isXComicOrigin && directUrl.isNotEmpty)
+      final Future<List<MangaSummary>> mbFuture = isXComicAuthorUrl
           ? Future.value(const <MangaSummary>[])
           : _mb
               .searchManga(
                 queryAuthor,
                 byAuthor: true,
                 aliasQueries: authorAliases,
+                verifiedTitleKeys: verifiedTitleKeys,
                 includeNsfw: includeNsfw,
               )
               .catchError((_) => const <MangaSummary>[]);
@@ -173,22 +181,24 @@ class _AuthorWorksScreenState extends State<AuthorWorksScreen> {
               .any((k) => k.length >= 4 && verifiedTitleKeys.contains(k));
 
       bool acceptScraperItem(MangaSummary item, {required bool verifiedEndpoint}) {
-        if (verifiedEndpoint) return true;
-        if (item.authors.isNotEmpty &&
-            MangaDeduplicator.authorMatchesAnyAlias(authorAliases, item.authors)) {
-          return true;
+        // Defense-in-depth: ALWAYS reject any item whose non-empty author field
+        // fails authorMatchesAnyAlias, even from a dedicated author endpoint.
+        if (item.authors.isNotEmpty) {
+          return MangaDeduplicator.authorMatchesAnyAlias(authorAliases, item.authors);
         }
+        if (verifiedEndpoint) return true;
         return matchesVerifiedTitle(item);
       }
 
       final xcomicItems = results[0]
           .where((m) => acceptScraperItem(
                 m,
-                verifiedEndpoint: isXComicOrigin && directUrl.isNotEmpty,
+                verifiedEndpoint: isXComicAuthorUrl,
               ))
           .toList();
-      // MangaDex resolved via verified author/artist UUIDs; also accept alias matches.
-      final mdItems = results[1];
+      final mdItems = results[1]
+          .where((m) => acceptScraperItem(m, verifiedEndpoint: true))
+          .toList();
       final mkItems = results[2]
           .where((m) => acceptScraperItem(m, verifiedEndpoint: isMkAuthorUrl))
           .toList();

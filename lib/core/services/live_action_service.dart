@@ -6,6 +6,7 @@ import '../models/anime.dart';
 import '../models/stream_source.dart';
 import '../utils/search_relevance.dart';
 import 'anisearch_service.dart';
+import 'archive_org_service.dart';
 import 'subtitle_service.dart';
 
 /// Cached non-blocking rating enricher (IMDb primary via Cinemeta -> TMDB -> TVMaze)
@@ -78,12 +79,15 @@ class LiveActionService {
 
   final http.Client _client;
   final AniSearchService _aniSearch;
+  final ArchiveOrgService _archiveOrg;
 
   LiveActionService({
     http.Client? client,
     AniSearchService? aniSearch,
+    ArchiveOrgService? archiveOrg,
   })  : _client = client ?? http.Client(),
-        _aniSearch = aniSearch ?? AniSearchService();
+        _aniSearch = aniSearch ?? AniSearchService(),
+        _archiveOrg = archiveOrg ?? ArchiveOrgService(client: client);
 
   static String decryptOtvPayload(String raw) {
     final trimmed = raw.trim();
@@ -162,6 +166,9 @@ class LiveActionService {
       raw = await _aniSearch.browseLiveAction(page: page, query: q);
     } else if (source == 'onetouchtv') {
       raw = await _browseOtv(category: effectiveCategory, query: q, page: page);
+    } else if (source == 'archive_org') {
+      final vids = await _archiveOrg.searchVideos(q, page: page);
+      raw = vids.map((v) => v.toLiveActionItem()).toList();
     } else if (source == 'asiaflix') {
       raw = await _browseAsiaFlix(category: effectiveCategory, query: q, page: page);
     } else {
@@ -1119,6 +1126,31 @@ class LiveActionService {
   }
 
   Future<LiveActionDetail> getDetail(LiveActionItem item) async {
+    if (item.source == 'archive_org') {
+      final ident = item.detailSlug.isNotEmpty
+          ? item.detailSlug
+          : item.id.replaceFirst(RegExp(r'^ia_'), '');
+      final det = await _archiveOrg.getVideoDetail(
+        ident,
+        baseItem: ArchiveVideoItem(
+          identifier: ident,
+          title: item.title,
+          description: item.description,
+          coverUrl: item.posterUrl,
+          date: item.releaseDate,
+          year: item.year,
+        ),
+      );
+      if (det != null) {
+        return det.toLiveActionDetail();
+      }
+      return LiveActionDetail(
+        item: item,
+        description: item.description,
+        episodes: const [],
+      );
+    }
+
     if (item.source == 'arc018') {
       final rawSlug = item.detailSlug.isNotEmpty ? item.detailSlug : item.id;
       final pageUrl = rawSlug.startsWith('http')
@@ -1869,6 +1901,32 @@ class LiveActionService {
   ) async {
     final sources = <StreamSource>[];
     final tracks = <SubtitleTrack>[];
+
+    if (item.source == 'archive_org') {
+      var directMirrors =
+          List<({String name, String url})>.from(episode.embedMirrors);
+      if (directMirrors.isEmpty) {
+        final det = await getDetail(item);
+        final match =
+            det.episodes.where((e) => e.number == episode.number).firstOrNull ??
+                det.episodes.firstOrNull;
+        if (match != null) {
+          directMirrors = match.embedMirrors;
+        }
+      }
+      for (final m in directMirrors) {
+        if (m.url.isEmpty) continue;
+        sources.add(StreamSource(
+          serverName: m.name.isNotEmpty ? m.name : 'Internet Archive MP4',
+          category: episode.isSub ? 'sub' : 'dub',
+          masterUrl: m.url,
+          qualities: {'Archive MP4': m.url},
+          subtitles: tracks,
+          headers: const {'User-Agent': _ua},
+        ));
+      }
+      return (sources: sources, tracks: tracks);
+    }
 
     if (item.source == 'onetouchtv') {
       final data = await _getOtvJson('web/vod/${item.id}/episode/${episode.number}');

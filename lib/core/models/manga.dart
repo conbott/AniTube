@@ -30,6 +30,7 @@ class MangaChapter {
   final int? groupId;
   final String? groupName;
   final String language;
+  final String? source;
 
   const MangaChapter({
     this.id = '',
@@ -41,6 +42,7 @@ class MangaChapter {
     this.groupId,
     this.groupName,
     this.language = 'en',
+    this.source,
   });
 }
 

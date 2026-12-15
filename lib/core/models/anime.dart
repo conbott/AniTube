@@ -686,5 +686,78 @@ class Anime {
       )).toList(),
     );
   }
+
+  /// Maps a Jikan v4 `/v4/anime` JSON entry into an [Anime] model cleanly.
+  factory Anime.fromJikanJson(Map<String, dynamic> json) {
+    final malId = json['mal_id'] as int? ?? 0;
+    final title = (json['title'] as String? ?? '').trim();
+    final english = (json['title_english'] as String? ?? '').trim();
+    final japanese = (json['title_japanese'] as String? ?? '').trim();
+
+    final images = json['images'] as Map<String, dynamic>? ?? const {};
+    final jpg = images['jpg'] as Map<String, dynamic>? ?? const {};
+    final webp = images['webp'] as Map<String, dynamic>? ?? const {};
+    final cover = (jpg['large_image_url'] ??
+            webp['large_image_url'] ??
+            jpg['image_url'] ??
+            webp['image_url'] ??
+            '')
+        .toString()
+        .trim();
+
+    final rawStatus = (json['status'] as String? ?? '').toLowerCase();
+    final status = rawStatus.contains('not yet')
+        ? 'NOT YET RELEASED'
+        : (rawStatus.contains('currently')
+            ? 'RELEASING'
+            : (rawStatus.contains('finished') ? 'FINISHED' : 'FINISHED'));
+
+    final rawScore = (json['score'] as num?)?.toDouble();
+    final genres = ((json['genres'] as List<dynamic>?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map((g) => (g['name'] as String? ?? '').trim())
+        .where((n) => n.isNotEmpty)
+        .toList();
+    final studios = ((json['studios'] as List<dynamic>?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map((s) => (s['name'] as String? ?? '').trim())
+        .where((n) => n.isNotEmpty)
+        .toList();
+
+    final rating = (json['rating'] as String? ?? '').toLowerCase();
+    final isAdult = rating.contains('rx') ||
+        rating.contains('hentai') ||
+        genres.any((g) => g.toLowerCase() == 'hentai');
+
+    int? startDateInt;
+    final fromIso = (json['aired']?['from'] as String? ?? '').trim();
+    final dateDigits = RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(fromIso);
+    if (dateDigits != null) {
+      startDateInt = int.tryParse(
+        '${dateDigits.group(1)}${dateDigits.group(2)}${dateDigits.group(3)}',
+      );
+    }
+
+    return Anime(
+      id: malId > 0 ? malId : title.hashCode.abs(),
+      malId: malId > 0 ? malId : null,
+      title: title.isNotEmpty ? title : english,
+      englishTitle: english.isNotEmpty ? english : title,
+      nativeTitle: japanese,
+      coverImage: cover,
+      description: (json['synopsis'] as String? ?? '').trim(),
+      format: (json['type'] as String? ?? 'MOVIE').toUpperCase(),
+      status: status,
+      episodes: json['episodes'] as int?,
+      seasonYear: (json['year'] as int?) ??
+          (startDateInt != null ? startDateInt ~/ 10000 : null),
+      averageScore: rawScore != null && rawScore > 0 ? rawScore * 10.0 : 0.0,
+      malScore: rawScore,
+      externalScoreSource: rawScore != null && rawScore > 0 ? 'MAL' : null,
+      isAdult: isAdult,
+      genres: genres,
+      studios: studios,
+    );
+  }
 }
 

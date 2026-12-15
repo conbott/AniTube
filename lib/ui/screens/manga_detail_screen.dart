@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/models/manga.dart';
 import '../../core/services/anilist_service.dart';
@@ -18,8 +19,10 @@ import '../../core/services/novel_service.dart';
 import '../../core/services/nsfw_sources_service.dart';
 import '../../core/utils/search_relevance.dart';
 import '../../providers/bookmark_provider.dart';
+import '../../providers/download_provider.dart';
 import '../../providers/history_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../widgets/magnet_handoff_dialog.dart';
 import '../widgets/manga_network_image.dart';
 import 'author_works_screen.dart';
 import 'manga_reader_screen.dart';
@@ -1624,6 +1627,19 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
     }
 
     final availableSources = <String>{'all', ...allVols.map((v) => v.sourceName)};
+    DownloadProvider? downloadProv;
+    try {
+      downloadProv = Provider.of<DownloadProvider>(context);
+    } catch (_) {
+      downloadProv = null;
+    }
+
+    final offlineEpubPaths = <String, String>{};
+    if (downloadProv != null) {
+      for (final d in downloadProv.epubDownloads) {
+        offlineEpubPaths[d.volumeId] = d.localPath;
+      }
+    }
 
     return [
       Wrap(
@@ -1641,6 +1657,8 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
                 'animeanyway' => 'AnimeAnyway',
                 'bunkobon' => 'Bunkobon',
                 'cyrisia' => 'Cyrisia',
+                'sway' => 'Sway',
+                'archive_org' => 'Archive.org',
                 _ => 'All Sources',
               };
               final sel = _novelSourceFilter == src;
@@ -1688,7 +1706,62 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
       else
         ...List.generate(filteredVols.length, (i) {
           final vol = filteredVols[i];
+          if (vol.hasExternalFallback) {
+            final hostTag = vol.downloadHostLabel ?? 'External Link';
+            return Card(
+              margin: const EdgeInsets.only(bottom: 10),
+              child: ListTile(
+                leading: vol.coverImage != null && vol.coverImage!.isNotEmpty
+                    ? ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: SizedBox(
+                          width: 42,
+                          height: 58,
+                          child: MangaNetworkImage(
+                            imageUrl: vol.coverImage!,
+                            fit: BoxFit.cover,
+                            cacheWidth: 200,
+                          ),
+                        ),
+                      )
+                    : const Icon(Icons.open_in_browser_rounded, color: AppColors.lemonGreen),
+                title: Text(
+                  vol.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold),
+                ),
+                subtitle: Text(
+                  '${vol.sourceBadge} • External ($hostTag)',
+                  style: const TextStyle(fontSize: 11.5, color: Colors.amberAccent),
+                ),
+                trailing: const Icon(Icons.open_in_new_rounded, color: AppColors.lemonGreen),
+                onTap: () async {
+                  final rawUrl = vol.externalUrl ?? '';
+                  final uri = Uri.tryParse(rawUrl);
+                  bool launched = false;
+                  if (uri != null) {
+                    try {
+                      launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    } catch (_) {
+                      launched = false;
+                    }
+                  }
+                  if (!launched && context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Could not open external $hostTag link.')),
+                    );
+                  }
+                },
+              ),
+            );
+          }
+
           if (vol.isEpubBacked || vol.chapters.isEmpty) {
+            final downloaded = downloadProv?.getDownloadedEpub(vol.id);
+            final isDownloading = downloadProv?.isDownloadingEpub(vol.id) ?? false;
+            final progress = downloadProv?.epubProgressFor(vol.id);
+
             return Card(
               margin: const EdgeInsets.only(bottom: 10),
               child: ListTile(
@@ -1713,10 +1786,74 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
                   style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.bold),
                 ),
                 subtitle: Text(
-                  '${vol.sourceBadge}${vol.releaseDate != null ? " • ${vol.releaseDate}" : ""}',
+                  downloaded != null
+                      ? '${vol.sourceBadge} • Offline (${downloaded.formattedSize})'
+                      : '${vol.sourceBadge}${vol.releaseDate != null ? " • ${vol.releaseDate}" : ""}',
                   style: const TextStyle(fontSize: 11.5, color: AppColors.lemonGreen),
                 ),
-                trailing: const Icon(Icons.chrome_reader_mode_rounded, color: AppColors.lemonGreen),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (vol.torrentUrl != null && vol.torrentUrl!.isNotEmpty)
+                      IconButton(
+                        tooltip: 'Open public .torrent / magnet hand-off',
+                        icon: const Icon(Icons.link_rounded, size: 19, color: Colors.amberAccent),
+                        onPressed: () {
+                          confirmAndLaunchTorrentHandoff(
+                            context,
+                            title: vol.title,
+                            uri: vol.torrentUrl!,
+                          );
+                        },
+                      ),
+                    if (vol.isEpubBacked && downloadProv != null)
+                      isDownloading
+                          ? IconButton(
+                              tooltip: 'Cancel download',
+                              icon: SizedBox(
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(
+                                  value: (progress != null && progress > 0) ? progress : null,
+                                  strokeWidth: 2.2,
+                                  color: AppColors.lemonGreen,
+                                ),
+                              ),
+                              onPressed: () => downloadProv!.cancelEpubDownload(vol.id),
+                            )
+                          : (downloaded != null
+                              ? IconButton(
+                                  key: ValueKey('delete_epub_${vol.id}'),
+                                  tooltip: 'Delete offline EPUB',
+                                  icon: const Icon(Icons.delete_outline_rounded, size: 20, color: Colors.redAccent),
+                                  onPressed: () => downloadProv!.deleteEpubDownload(vol.id),
+                                )
+                              : IconButton(
+                                  key: ValueKey('download_epub_${vol.id}'),
+                                  tooltip: 'Download EPUB for offline reading',
+                                  icon: const Icon(Icons.download_for_offline_outlined, size: 21, color: AppColors.lemonGreen),
+                                  onPressed: () async {
+                                    final ok = await downloadProv!.downloadEpub(
+                                      series: nd.summary,
+                                      volume: vol,
+                                    );
+                                    if (!context.mounted) return;
+                                    final savedItem =
+                                        downloadProv.getDownloadedEpub(vol.id);
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          ok
+                                              ? 'Saved to ${savedItem?.displayPath ?? vol.title}'
+                                              : 'Download failed: ${downloadProv.lastError ?? "Check connection"}',
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                )),
+                    const Icon(Icons.chrome_reader_mode_rounded, color: AppColors.lemonGreen),
+                  ],
+                ),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -1727,6 +1864,7 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
                         initialVolumeIndex: i,
                         seriesSummary: nd.summary,
                         novelService: _novels,
+                        offlineEpubPaths: offlineEpubPaths,
                       ),
                     ),
                   );

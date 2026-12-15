@@ -3,10 +3,12 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/services/google_sync_service.dart';
+import '../../core/services/update_check_service.dart';
 import '../../providers/anime_provider.dart';
 import '../../providers/bookmark_provider.dart';
 import '../../providers/history_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../widgets/update_dialog.dart';
 import 'home_screen.dart';
 import 'movies_screen.dart';
 import 'live_action_screen.dart';
@@ -18,7 +20,12 @@ import 'library_screen.dart';
 import '../widgets/horizontal_fade_scroll_bar.dart';
 
 class MainNavScreen extends StatefulWidget {
-  const MainNavScreen({super.key});
+  final UpdateCheckService? updateCheckService;
+
+  const MainNavScreen({
+    super.key,
+    this.updateCheckService,
+  });
 
   @override
   State<MainNavScreen> createState() => _MainNavScreenState();
@@ -27,6 +34,7 @@ class MainNavScreen extends StatefulWidget {
 class _MainNavScreenState extends State<MainNavScreen> {
   int _currentIndex = 0;
   bool _initialSyncExecuted = false;
+  bool _updateCheckExecuted = false;
   Timer? _periodicSyncTimer;
 
   @override
@@ -34,7 +42,30 @@ class _MainNavScreenState extends State<MainNavScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_runInitialSyncThenStartTimer());
+      unawaited(_runLaunchUpdateCheck());
     });
+  }
+
+  Future<void> _runLaunchUpdateCheck() async {
+    if (_updateCheckExecuted || !mounted) return;
+    _updateCheckExecuted = true;
+    try {
+      final service = widget.updateCheckService ??
+          UpdateCheckService.debugOverride ??
+          UpdateCheckService();
+      final result = await service.checkForUpdates(force: false);
+      if (!mounted) return;
+      if (result.status == UpdateCheckStatus.updateAvailable &&
+          result.update != null) {
+        await showUpdateAvailableDialog(
+          context,
+          update: result.update!,
+          service: service,
+        );
+      }
+    } catch (_) {
+      // Fail completely silently on launch checks.
+    }
   }
 
   Future<void> _runInitialSyncThenStartTimer() async {
@@ -95,11 +126,12 @@ class _MainNavScreenState extends State<MainNavScreen> {
 
     final screens = [
       const HomeScreen(),
-      const MoviesScreen(),
+      MoviesScreen(isActive: _currentIndex == 1),
       const LiveActionScreen(),
-      const MangaScreen(),
+      MangaScreen(isActive: _currentIndex == 3),
       const SearchScreen(),
       SubscriptionsScreen(
+        isActive: _currentIndex == 5,
         onExploreTap: () {
           setState(() => _currentIndex = 0);
         },

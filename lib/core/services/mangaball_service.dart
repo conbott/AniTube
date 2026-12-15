@@ -129,6 +129,7 @@ class MangaBallService {
     bool byAuthor = false,
     bool includeNsfw = false,
     List<String> aliasQueries = const [],
+    Set<String> verifiedTitleKeys = const {},
   }) async {
     lastError = null;
     lastErrorIsConnection = false;
@@ -163,9 +164,14 @@ class MangaBallService {
           for (final a in aliasQueries)
             if (a.trim().isNotEmpty) a.trim(),
         ];
-        final authorMatched = parsed
-            .where((m) => MangaDeduplicator.authorMatchesAnyAlias(allAliases, m.authors))
-            .toList();
+        final authorMatched = parsed.where((m) {
+          if (m.authors.isNotEmpty) {
+            return MangaDeduplicator.authorMatchesAnyAlias(allAliases, m.authors);
+          }
+          return verifiedTitleKeys.isNotEmpty &&
+              MangaDeduplicator.aliasKeysFor(m)
+                  .any((k) => k.length >= 4 && verifiedTitleKeys.contains(k));
+        }).toList();
         return _enrichCovers(authorMatched, includeNsfw: includeNsfw);
       }
       final ranked = SearchRelevanceHelper.filterAndRank<MangaSummary>(
@@ -383,6 +389,11 @@ class MangaBallService {
           if (name.isNotEmpty && seen.add(name)) {
             out.add(name);
           }
+        }
+      } else if (val is String) {
+        final name = val.trim();
+        if (name.isNotEmpty && seen.add(name)) {
+          out.add(name);
         }
       }
     }

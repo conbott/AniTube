@@ -9,6 +9,7 @@ import 'package:fvp/fvp.dart' as fvp;
 import 'core/services/storage_service.dart';
 import 'core/services/anilist_service.dart';
 import 'core/services/appwrite_sync_service.dart';
+import 'core/services/doh_http_client.dart';
 import 'core/services/google_sync_service.dart';
 import 'core/services/hianime_scraper.dart';
 import 'core/services/gogo_scraper.dart';
@@ -95,11 +96,13 @@ void main() async {
 
     try {
       await GoogleSyncService(storage).mergeFromLocalSnapshot();
+      settingsProvider.reload();
       bookmarkProvider.reload();
       historyProvider.reload();
     } catch (_) {}
-    final initialNsfw = storage.loadProfile().showNsfw;
-    if (storage.loadProfile().isGoogleSignedIn) {
+    DohHttpClient.setEnabled(settingsProvider.useDnsOverHttps);
+    final initialNsfw = settingsProvider.showNsfw;
+    if (settingsProvider.isGoogleSignedIn) {
       final lastSig = storage.loadLastSyncedCloudSignature();
       GoogleSyncService.pendingChangesNotifier.value =
           lastSig != null && lastSig != storage.computeSyncStateSignature();
@@ -107,7 +110,7 @@ void main() async {
     _logError('StorageService initialized');
 
     // Initialize Network & Scraper Services
-    final aniListService = AniListService();
+    final aniListService = AniListService(client: DohHttpClient());
     final hianimeScraper = HiAnimeScraper();
     final gogoScraper = GogoScraper();
     final animeggScraper = AnimeggScraper();
@@ -121,7 +124,7 @@ void main() async {
           ChangeNotifierProvider.value(value: historyProvider),
           ChangeNotifierProvider(create: (_) => DownloadProvider(storage, downloadService)),
           ChangeNotifierProvider(
-            create: (_) => AnimeProvider(aniListService)
+            create: (_) => AnimeProvider(aniListService, storage: storage)
               ..setIncludeNsfw(initialNsfw, reload: false)
               ..fetchHomeData(),
           ),

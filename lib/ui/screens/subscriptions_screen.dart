@@ -12,8 +12,13 @@ import 'player_screen.dart';
 
 class SubscriptionsScreen extends StatefulWidget {
   final VoidCallback onExploreTap;
+  final bool isActive;
 
-  const SubscriptionsScreen({super.key, required this.onExploreTap});
+  const SubscriptionsScreen({
+    super.key,
+    required this.onExploreTap,
+    this.isActive = true,
+  });
 
   @override
   State<SubscriptionsScreen> createState() => _SubscriptionsScreenState();
@@ -32,9 +37,16 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final bookmarks = Provider.of<BookmarkProvider>(context);
+  void didUpdateWidget(covariant SubscriptionsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive) {
+      _syncIfActive();
+    }
+  }
+
+  void _syncIfActive() {
+    if (!widget.isActive) return;
+    final bookmarks = Provider.of<BookmarkProvider>(context, listen: false);
     final animeProv = Provider.of<AnimeProvider>(context, listen: false);
     final ids = bookmarks.bookmarks.map((a) => a.id).where((id) => id > 0).toList()..sort();
     final key = '${ids.join(",")}_${animeProv.includeNsfw}';
@@ -46,6 +58,13 @@ class _SubscriptionsScreenState extends State<SubscriptionsScreen> {
         }
       });
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    Provider.of<BookmarkProvider>(context);
+    _syncIfActive();
   }
 
   void _onScroll() {

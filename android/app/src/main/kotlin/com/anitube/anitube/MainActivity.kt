@@ -1,8 +1,12 @@
 package com.anitube.anitube
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
@@ -13,6 +17,7 @@ import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
     private val channelName = "anitube/window"
+    private val downloadsChannelName = "com.anitube/device_downloads"
     private val pickImageRequest = 9042
     private val pickBookmarkRequest = 9043
     private var pendingImageResult: MethodChannel.Result? = null
@@ -68,6 +73,142 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, downloadsChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "saveToPublicDownloads" -> {
+                        val fileName = call.argument<String>("fileName") ?: "book.epub"
+                        val mimeType = call.argument<String>("mimeType") ?: "application/epub+zip"
+                        val tempFilePath = call.argument<String>("tempFilePath") ?: ""
+                        Thread {
+                            try {
+                                val saved = saveToPublicDownloadsImpl(fileName, mimeType, tempFilePath)
+                                runOnUiThread { result.success(saved) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("SAVE_FAILED", e.message ?: "Failed saving download", null)
+                                }
+                            }
+                        }.start()
+                    }
+                    "readContentUri" -> {
+                        val uriStr = call.argument<String>("uri") ?: ""
+                        Thread {
+                            try {
+                                val bytes = readUriOrFileBytes(uriStr)
+                                runOnUiThread { result.success(bytes) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("READ_FAILED", e.message ?: "Failed reading download", null)
+                                }
+                            }
+                        }.start()
+                    }
+                    "deleteContentUri" -> {
+                        val uriStr = call.argument<String>("uri") ?: ""
+                        Thread {
+                            try {
+                                val deleted = deleteUriOrFile(uriStr)
+                                runOnUiThread { result.success(deleted) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("DELETE_FAILED", e.message ?: "Failed deleting download", null)
+                                }
+                            }
+                        }.start()
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun saveToPublicDownloadsImpl(
+        rawFileName: String,
+        mimeType: String,
+        tempFilePath: String
+    ): Map<String, String> {
+        val src = File(tempFilePath)
+        if (!src.exists()) {
+            throw IllegalArgumentException("Source temp file does not exist")
+        }
+        val cleanName = rawFileName.trim().ifEmpty { "book.epub" }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/AniTube"
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore returned null URI")
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("Could not open output stream")
+
+                val publish = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, publish, null, null)
+                val finalName = queryDisplayName(uri) ?: cleanName
+                return mapOf(
+                    "uri" to uri.toString(),
+                    "displayPath" to "Downloads/AniTube/$finalName"
+                )
+            } catch (e: Exception) {
+                try {
+                    contentResolver.delete(uri, null, null)
+                } catch (_: Exception) {}
+                throw e
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        val publicDownloads = Environment.getExternalStoragePublicDirectory(
+            Environment.DIRECTORY_DOWNLOADS
+        )
+        val aniDir = File(publicDownloads, "AniTube").apply { mkdirs() }
+        var dest = File(aniDir, cleanName)
+        if (dest.exists()) {
+            val dot = cleanName.lastIndexOf('.')
+            val stem = if (dot > 0) cleanName.substring(0, dot) else cleanName
+            val ext = if (dot > 0) cleanName.substring(dot) else ""
+            var idx = 2
+            while (dest.exists() && idx < 1000) {
+                dest = File(aniDir, "$stem ($idx)$ext")
+                idx++
+            }
+        }
+        src.inputStream().use { inp ->
+            FileOutputStream(dest).use { out -> inp.copyTo(out) }
+        }
+        return mapOf(
+            "uri" to dest.absolutePath,
+            "displayPath" to "Downloads/AniTube/${dest.name}"
+        )
+    }
+
+    private fun readUriOrFileBytes(uriOrPath: String): ByteArray {
+        if (uriOrPath.startsWith("content://")) {
+            val uri = Uri.parse(uriOrPath)
+            return contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalStateException("Cannot open content URI")
+        }
+        return File(uriOrPath).readBytes()
+    }
+
+    private fun deleteUriOrFile(uriOrPath: String): Boolean {
+        if (uriOrPath.startsWith("content://")) {
+            val uri = Uri.parse(uriOrPath)
+            return contentResolver.delete(uri, null, null) > 0
+        }
+        val f = File(uriOrPath)
+        return if (f.exists()) f.delete() else false
     }
 
     private fun queryDisplayName(uri: Uri): String? {

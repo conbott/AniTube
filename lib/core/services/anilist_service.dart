@@ -1,9 +1,32 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:io' show Platform;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:http/http.dart' as http;
 import '../models/anime.dart';
 import '../models/manga.dart';
 import '../utils/manga_deduplicator.dart';
 import '../utils/search_relevance.dart';
+import 'doh_http_client.dart';
+
+class AniListHomeFeeds {
+  final List<Anime> trending;
+  final List<Anime> popularSeason;
+  final List<Anime> topRated;
+  final List<Anime> upcoming;
+  final List<AiringEpisodeItem> recentEpisodes;
+  final List<Anime> recentMovies;
+
+  const AniListHomeFeeds({
+    this.trending = const [],
+    this.popularSeason = const [],
+    this.topRated = const [],
+    this.upcoming = const [],
+    this.recentEpisodes = const [],
+    this.recentMovies = const [],
+  });
+}
 
 /// Result from AniList GraphQL `Staff(search: $name)` lookup containing
 /// staff name aliases, `staffMedia(type: MANGA)` titles/synonyms, and works.
@@ -110,36 +133,457 @@ class AniListService {
   ''';
 
   final http.Client _client;
+  final Duration _retryDelay;
+  final Duration _cacheTtl;
+  final Duration _pacingGap;
+  final DateTime Function() _clock;
+  final int _maxConcurrentRequests;
+  final void Function(Duration)? _onBackoff;
 
-  AniListService({http.Client? client}) : _client = client ?? http.Client();
+  final LinkedHashMap<String, ({Map<String, dynamic> data, DateTime expiresAt})>
+      _responseCache = LinkedHashMap();
+  final Map<String, Future<Map<String, dynamic>>> _inFlightQueries = {};
+
+  static DateTime? _sharedRateLimitedUntil;
+  static DateTime? _sharedLastPostCompletedAt;
+  static int _sharedActiveRequests = 0;
+  static final List<Completer<void>> _sharedConcurrencyQueue = [];
+
+  @visibleForTesting
+  static void resetSharedThrottleState() {
+    _sharedRateLimitedUntil = null;
+    _sharedLastPostCompletedAt = null;
+    _sharedActiveRequests = 0;
+    while (_sharedConcurrencyQueue.isNotEmpty) {
+      final next = _sharedConcurrencyQueue.removeAt(0);
+      if (!next.isCompleted) next.complete();
+    }
+  }
+
+  static const int _maxCacheEntries = 60;
+
+  static bool get _isFlutterTest =>
+      !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+
+  AniListService({
+    http.Client? client,
+    Duration retryDelay = const Duration(milliseconds: 200),
+    Duration cacheTtl = const Duration(minutes: 3),
+    Duration? pacingGap,
+    DateTime Function()? clock,
+    int maxConcurrentRequests = 1,
+    void Function(Duration)? onBackoff,
+  })  : _client = client ?? DohHttpClient(),
+        _retryDelay = retryDelay,
+        _cacheTtl = cacheTtl,
+        _pacingGap = pacingGap ??
+            (_isFlutterTest
+                ? Duration.zero
+                : const Duration(milliseconds: 300)),
+        _clock = clock ?? DateTime.now,
+        _maxConcurrentRequests = maxConcurrentRequests < 1 ? 1 : maxConcurrentRequests,
+        _onBackoff = onBackoff;
+
+  void clearCache() {
+    _responseCache.clear();
+  }
+
+  static Duration compute429Backoff(Map<String, String> headers, int attempt) {
+    String? retryAfter;
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == 'retry-after') {
+        retryAfter = entry.value.trim();
+        break;
+      }
+    }
+    final parsedSec = retryAfter != null ? int.tryParse(retryAfter) : null;
+    if (parsedSec != null && parsedSec > 0) {
+      return Duration(seconds: parsedSec.clamp(1, 3));
+    }
+    return Duration(milliseconds: 600 * (attempt + 1));
+  }
+
+  static String _buildCacheKey(String query, Map<String, dynamic> variables) {
+    final normQuery = query.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final sortedKeys = variables.keys.toList()..sort();
+    final canonicalVars = {for (final k in sortedKeys) k: variables[k]};
+    return '$normQuery|${jsonEncode(canonicalVars)}';
+  }
+
+  Future<void> _acquireConcurrencySlot() async {
+    if (_sharedActiveRequests < _maxConcurrentRequests) {
+      _sharedActiveRequests++;
+      return;
+    }
+    final c = Completer<void>();
+    _sharedConcurrencyQueue.add(c);
+    await c.future;
+  }
+
+  void _releaseConcurrencySlot() {
+    if (_sharedConcurrencyQueue.isNotEmpty) {
+      _sharedConcurrencyQueue.removeAt(0).complete();
+      return;
+    }
+    if (_sharedActiveRequests > 0) {
+      _sharedActiveRequests--;
+    }
+  }
+
+  void _putCache(String key, Map<String, dynamic> data) {
+    if (_cacheTtl <= Duration.zero) return;
+    _responseCache.remove(key);
+    _responseCache[key] = (data: data, expiresAt: _clock().add(_cacheTtl));
+    while (_responseCache.length > _maxCacheEntries) {
+      _responseCache.remove(_responseCache.keys.first);
+    }
+  }
 
   Future<Map<String, dynamic>> _postQuery(
-      String query, Map<String, dynamic> variables) async {
-    final response = await _client.post(
-      Uri.parse(_endpoint),
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    String query,
+    Map<String, dynamic> variables, {
+    bool forceRefresh = false,
+  }) async {
+    final key = _buildCacheKey(query, variables);
+    if (!forceRefresh && _cacheTtl > Duration.zero) {
+      final cached = _responseCache[key];
+      if (cached != null) {
+        if (_clock().isBefore(cached.expiresAt)) {
+          return cached.data;
+        }
+        _responseCache.remove(key);
+      }
+    }
+
+    if (!forceRefresh) {
+      final existing = _inFlightQueries[key];
+      if (existing != null) {
+        return existing;
+      }
+    }
+
+    final future = _executePostWithConcurrencyAndCooldown(query, variables, key);
+    if (!forceRefresh) {
+      _inFlightQueries[key] = future;
+    }
+    try {
+      return await future;
+    } finally {
+      if (!forceRefresh && identical(_inFlightQueries[key], future)) {
+        _inFlightQueries.remove(key);
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> _executePostWithConcurrencyAndCooldown(
+    String query,
+    Map<String, dynamic> variables,
+    String cacheKey,
+  ) async {
+    await _acquireConcurrencySlot();
+    try {
+      const maxAttempts = 2;
+      DateTime? localWaitedUntil;
+      for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        final limitedUntil = _sharedRateLimitedUntil;
+        if (limitedUntil != null &&
+            (localWaitedUntil == null ||
+                limitedUntil.isAfter(localWaitedUntil))) {
+          var remaining = limitedUntil.difference(_clock());
+          if (remaining > Duration.zero) {
+            if (remaining > const Duration(seconds: 3)) {
+              remaining = const Duration(seconds: 3);
+            }
+            _onBackoff?.call(remaining);
+            if (_retryDelay > Duration.zero) {
+              await Future.delayed(remaining);
+            }
+            localWaitedUntil = limitedUntil;
+          }
+        }
+
+        try {
+          if (attempt == 0 &&
+              _retryDelay > Duration.zero &&
+              _pacingGap > Duration.zero &&
+              _sharedLastPostCompletedAt != null) {
+            final elapsed = _clock().difference(_sharedLastPostCompletedAt!);
+            if (elapsed >= Duration.zero && elapsed < _pacingGap) {
+              await Future.delayed(_pacingGap - elapsed);
+            }
+          }
+
+          final response = await _client.post(
+            Uri.parse(_endpoint),
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            },
+            body: jsonEncode({
+              'query': query,
+              'variables': variables,
+            }),
+          );
+          _sharedLastPostCompletedAt = _clock();
+
+          if (response.statusCode == 429) {
+            final plannedWait = compute429Backoff(response.headers, attempt);
+            final targetUntil = _clock().add(plannedWait);
+            if (_sharedRateLimitedUntil == null ||
+                targetUntil.isAfter(_sharedRateLimitedUntil!)) {
+              _sharedRateLimitedUntil = targetUntil;
+            }
+            if (attempt + 1 < maxAttempts) {
+              _onBackoff?.call(plannedWait);
+              if (_retryDelay > Duration.zero && plannedWait > Duration.zero) {
+                await Future.delayed(plannedWait);
+              }
+              localWaitedUntil = _sharedRateLimitedUntil;
+              continue;
+            }
+          }
+
+          final isTransient5xx = response.statusCode == 502 ||
+              response.statusCode == 503 ||
+              response.statusCode == 504;
+          if (isTransient5xx && attempt + 1 < maxAttempts) {
+            final plannedWait = _retryDelay * (attempt + 1);
+            _onBackoff?.call(plannedWait);
+            if (_retryDelay > Duration.zero && plannedWait > Duration.zero) {
+              await Future.delayed(plannedWait);
+            }
+            continue;
+          }
+
+          if (response.statusCode != 200) {
+            throw Exception(
+                'AniList GraphQL error: ${response.statusCode} - ${response.body}');
+          }
+
+          final data = jsonDecode(response.body) as Map<String, dynamic>;
+          if (data.containsKey('errors')) {
+            final errors = data['errors'] as List<dynamic>;
+            throw Exception('AniList error: ${errors.first['message']}');
+          }
+          final parsed = data['data'] as Map<String, dynamic>;
+          _putCache(cacheKey, parsed);
+          return parsed;
+        } catch (e) {
+          final canRetry = attempt + 1 < maxAttempts &&
+              DohHttpClient.isRecoverableNetworkError(e);
+          if (!canRetry) rethrow;
+          final plannedWait = _retryDelay * (attempt + 1);
+          _onBackoff?.call(plannedWait);
+          if (_retryDelay > Duration.zero && plannedWait > Duration.zero) {
+            await Future.delayed(plannedWait);
+          }
+        }
+      }
+      throw Exception('AniList request failed after retries.');
+    } finally {
+      _releaseConcurrencySlot();
+    }
+  }
+
+  /// Fetches all 5 Home feeds in ONE single aliased GraphQL POST request
+  /// to avoid cold-start burst 429 rate-limiting on AniList.
+  Future<AniListHomeFeeds> getHomeFeeds({
+    int perPage = 20,
+    bool includeNsfw = false,
+    DateTime? now,
+    bool forceRefresh = false,
+  }) async {
+    final sy = currentSeasonAndYear(now: now);
+    final refNow = now ?? DateTime.now();
+    final theatricalStart = refNow.subtract(const Duration(days: 150));
+    final theatricalCut = theatricalStart.year * 10000 +
+        theatricalStart.month * 100 +
+        theatricalStart.day;
+    final adultFilter = includeNsfw ? '' : 'isAdult: false, ';
+
+    final query = '''
+      query (\$perPage: Int, \$season: MediaSeason, \$seasonYear: Int) {
+        trending: Page(page: 1, perPage: \$perPage) {
+          media(type: ANIME, ${adultFilter}sort: [TRENDING_DESC, POPULARITY_DESC]) {
+            $_mediaQuery
+          }
+        }
+        popularSeason: Page(page: 1, perPage: \$perPage) {
+          media(type: ANIME, season: \$season, seasonYear: \$seasonYear, status_in: [RELEASING, FINISHED], ${adultFilter}sort: [POPULARITY_DESC]) {
+            $_mediaQuery
+          }
+        }
+        popularReleasing: Page(page: 1, perPage: \$perPage) {
+          media(type: ANIME, status: RELEASING, ${adultFilter}sort: [TRENDING_DESC, POPULARITY_DESC]) {
+            $_mediaQuery
+          }
+        }
+        topRated: Page(page: 1, perPage: \$perPage) {
+          media(type: ANIME, ${adultFilter}sort: [SCORE_DESC]) {
+            $_mediaQuery
+          }
+        }
+        upcomingNotReleased: Page(page: 1, perPage: \$perPage) {
+          media(type: ANIME, status: NOT_YET_RELEASED, ${adultFilter}sort: [POPULARITY_DESC, START_DATE]) {
+            $_mediaQuery
+          }
+        }
+        upcomingTheatrical: Page(page: 1, perPage: 10) {
+          media(type: ANIME, format: MOVIE, status_in: [FINISHED, RELEASING], startDate_greater: $theatricalCut, ${adultFilter}sort: [POPULARITY_DESC]) {
+            $_mediaQuery
+          }
+        }
+        recentSchedules1: Page(page: 1, perPage: 30) {
+          airingSchedules(notYetAired: false, sort: [TIME_DESC]) {
+            id
+            episode
+            airingAt
+            media {
+              $_mediaQuery
+            }
+          }
+        }
+        recentSchedules2: Page(page: 2, perPage: 30) {
+          airingSchedules(notYetAired: false, sort: [TIME_DESC]) {
+            id
+            episode
+            airingAt
+            media {
+              $_mediaQuery
+            }
+          }
+        }
+        recentMovies: Page(page: 1, perPage: 25) {
+          media(type: ANIME, format: MOVIE, status_in: [FINISHED, RELEASING], startDate_greater: 20120101, startDate_lesser: $theatricalCut, ${adultFilter}sort: [START_DATE_DESC, POPULARITY_DESC]) {
+            $_mediaQuery
+          }
+        }
+      }
+    ''';
+
+    final data = await _postQuery(
+      query,
+      {
+        'perPage': perPage,
+        'season': sy.season,
+        'seasonYear': sy.year,
       },
-      body: jsonEncode({
-        'query': query,
-        'variables': variables,
-      }),
+      forceRefresh: forceRefresh,
     );
 
-    if (response.statusCode != 200) {
-      throw Exception(
-          'AniList GraphQL error: ${response.statusCode} - ${response.body}');
+    final fallbackPage = data['Page'] as Map<String, dynamic>?;
+    List<Anime> parseStandardMedia(dynamic rawList) {
+      final list = rawList as List<dynamic>? ?? const [];
+      return list
+          .whereType<Map<String, dynamic>>()
+          .map(Anime.fromAniListJson)
+          .where((a) =>
+              (includeNsfw || !a.isNsfwContent) &&
+              !a.isUpcoming &&
+              !a.isInTheatricalWindow)
+          .toList();
     }
 
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    if (data.containsKey('errors')) {
-      final errors = data['errors'] as List<dynamic>;
-      throw Exception('AniList error: ${errors.first['message']}');
+    final trending = parseStandardMedia(
+      (data['trending'] as Map<String, dynamic>?)?['media'] ?? fallbackPage?['media'],
+    );
+    final seasonList = parseStandardMedia(
+      (data['popularSeason'] as Map<String, dynamic>?)?['media'] ?? fallbackPage?['media'],
+    );
+    final releasingList = parseStandardMedia(
+      (data['popularReleasing'] as Map<String, dynamic>?)?['media'],
+    );
+    final seenPop = <int>{};
+    final popularSeason = <Anime>[];
+    for (final a in [...seasonList, ...releasingList]) {
+      if (seenPop.add(a.id)) {
+        popularSeason.add(a);
+      }
     }
-    return data['data'] as Map<String, dynamic>;
+
+    final topRated = parseStandardMedia(
+      (data['topRated'] as Map<String, dynamic>?)?['media'] ?? fallbackPage?['media'],
+    );
+
+    final upcomingPage = data['upcomingNotReleased'] as Map<String, dynamic>?;
+    final upcomingRaw = (upcomingPage != null
+            ? upcomingPage['media']
+            : fallbackPage?['media']) as List<dynamic>? ??
+        const [];
+    final upcoming = upcomingRaw
+        .whereType<Map<String, dynamic>>()
+        .map(Anime.fromAniListJson)
+        .where((a) =>
+            (includeNsfw || !a.isNsfwContent) &&
+            (upcomingPage != null || a.isUpcoming))
+        .toList();
+    final theatricalRaw =
+        (data['upcomingTheatrical'] as Map<String, dynamic>?)?['media'] as List<dynamic>? ??
+            const [];
+    final seenUpcoming = upcoming.map((a) => a.id).toSet();
+    for (final raw in theatricalRaw.whereType<Map<String, dynamic>>()) {
+      final a = Anime.fromAniListJson(raw);
+      if (!includeNsfw && a.isNsfwContent) continue;
+      if ((a.isUpcoming || a.isInTheatricalWindow) && seenUpcoming.add(a.id)) {
+        upcoming.add(a);
+      }
+    }
+
+    final recentRaw = [
+      ...(((data['recentSchedules1'] as Map<String, dynamic>?)?['airingSchedules'] ??
+              fallbackPage?['airingSchedules']) as List<dynamic>? ??
+          const []),
+      ...((data['recentSchedules2'] as Map<String, dynamic>?)?['airingSchedules']
+              as List<dynamic>? ??
+          const []),
+    ];
+    final recentEpisodes = <AiringEpisodeItem>[];
+    final seenRecentKeys = <String>{};
+    for (final item in recentRaw.whereType<Map<String, dynamic>>()) {
+      final mediaMap = item['media'] as Map<String, dynamic>?;
+      if (mediaMap == null) continue;
+      final anime = Anime.fromAniListJson(mediaMap);
+      if (!includeNsfw && anime.isNsfwContent) continue;
+      if (anime.isUpcoming || anime.isInTheatricalWindow) continue;
+      final ep = item['episode'] as int? ?? 1;
+      if (seenRecentKeys.add('${anime.id}_$ep')) {
+        recentEpisodes.add(AiringEpisodeItem(
+          id: item['id'] as int? ?? 0,
+          episode: ep,
+          airingAt: item['airingAt'] as int? ?? 0,
+          anime: anime,
+        ));
+      }
+    }
+
+    final recentMoviesPage = data['recentMovies'] as Map<String, dynamic>?;
+    final recentMoviesRaw =
+        recentMoviesPage?['media'] as List<dynamic>? ?? const [];
+    final recentMovies = recentMoviesRaw
+        .whereType<Map<String, dynamic>>()
+        .map(Anime.fromAniListJson)
+        .where((a) {
+          if (!includeNsfw && a.isNsfwContent) return false;
+          if (a.displayTitle.isEmpty ||
+              a.displayTitle.contains('(Title to be Announced)') ||
+              a.title.contains('(Title to be Announced)')) {
+            return false;
+          }
+          if (a.isUpcoming || a.isInTheatricalWindow) return false;
+          return true;
+        })
+        .toList();
+
+    return AniListHomeFeeds(
+      trending: trending,
+      popularSeason: popularSeason.take(perPage).toList(),
+      topRated: topRated,
+      upcoming: upcoming,
+      recentEpisodes: recentEpisodes,
+      recentMovies: recentMovies,
+    );
   }
 
   Future<List<Anime>> getTrending({
@@ -559,6 +1003,63 @@ class AniListService {
     }
   }
 
+  /// Public Jikan v4 fallback for Anime Movies when AniList rate-limits (HTTP 429).
+  Future<List<Anime>> getMoviesFromJikan({
+    int page = 1,
+    int perPage = 25,
+    String? search,
+    String category = 'recent',
+    bool includeNsfw = false,
+  }) async {
+    final trimmed = search?.trim() ?? '';
+    final params = <String, String>{
+      'type': 'movie',
+      'page': '$page',
+      'limit': '${perPage.clamp(1, 25)}',
+      if (!includeNsfw) 'sfw': 'true',
+    };
+    if (trimmed.isNotEmpty) {
+      params['q'] = trimmed;
+    } else if (category == 'popular') {
+      params['order_by'] = 'popularity';
+    } else if (category == 'upcoming') {
+      params['status'] = 'upcoming';
+    } else {
+      params['order_by'] = 'start_date';
+      params['sort'] = 'desc';
+    }
+
+    final uri = Uri.https('api.jikan.moe', '/v4/anime', params);
+    final res = await _client
+        .get(uri, headers: const {'Accept': 'application/json'})
+        .timeout(const Duration(seconds: 4));
+    if (res.statusCode != 200) {
+      throw Exception('Jikan v4 HTTP ${res.statusCode}');
+    }
+    final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+    final rawList = (decoded['data'] as List<dynamic>?) ?? const [];
+    final out = rawList
+        .whereType<Map<String, dynamic>>()
+        .map(Anime.fromJikanJson)
+        .where((a) {
+          if (!includeNsfw && a.isNsfwContent) return false;
+          if (a.displayTitle.isEmpty) return false;
+          if (trimmed.isEmpty && category != 'upcoming' && a.isUpcoming) {
+            return false;
+          }
+          return true;
+        })
+        .toList();
+    if (trimmed.isNotEmpty) {
+      return SearchRelevanceHelper.filterAndRank<Anime>(
+        out,
+        trimmed,
+        (a) => [a.englishTitle, a.title, a.nativeTitle],
+      );
+    }
+    return out;
+  }
+
   /// Fetch Anime Movies with tab categories ('recent', 'popular', 'upcoming') and search filter
   Future<List<Anime>> getMovies({
     int page = 1,
@@ -566,6 +1067,7 @@ class AniListService {
     String? search,
     String category = 'recent',
     bool includeNsfw = false,
+    bool forceRefresh = false,
   }) async {
     final hasSearch = search != null && search.trim().isNotEmpty;
     final now = DateTime.now();
@@ -596,65 +1098,82 @@ class AniListService {
       }
     ''';
 
+    final variables = <String, dynamic>{'page': page, 'perPage': perPage};
+    if (hasSearch) {
+      variables['search'] = search.trim();
+    }
+
+    final Map<String, dynamic> data;
     try {
-      final variables = <String, dynamic>{'page': page, 'perPage': perPage};
-      if (hasSearch) {
-        variables['search'] = search.trim();
-      }
-
-      final data = await _postQuery(query, variables);
-      final list = (data['Page']?['media'] as List<dynamic>?) ?? [];
-      final movies = list
-          .map((json) => Anime.fromAniListJson(json as Map<String, dynamic>))
-          .where((a) {
-            if (!includeNsfw && a.isNsfwContent) return false;
-            if (a.displayTitle.isEmpty ||
-                a.displayTitle.contains('(Title to be Announced)') ||
-                a.title.contains('(Title to be Announced)')) {
-              return false;
-            }
-            if (!hasSearch && category != 'upcoming') {
-              if (a.isUpcoming || a.isInTheatricalWindow) return false;
-            }
-            return true;
-          })
-          .toList();
-
-      // Include newly-premiered theatrical-window movies in Movies -> Upcoming cleanly
-      if (!hasSearch && category == 'upcoming' && page == 1) {
+      data = await _postQuery(query, variables, forceRefresh: forceRefresh);
+    } catch (e) {
+      final msg = e.toString().toLowerCase();
+      final isRateLimited =
+          msg.contains('429') || msg.contains('too many requests');
+      if (isRateLimited) {
         try {
-          final theatricalQuery = '''
-            query (\$perPage: Int) {
-              Page(page: 1, perPage: \$perPage) {
-                media(type: ANIME, format: MOVIE, status_in: [FINISHED, RELEASING], startDate_greater: $cutoffDateNum, ${adultFilter}sort: [START_DATE_DESC, POPULARITY_DESC]) {
-                  $_mediaQuery
-                }
+          return await getMoviesFromJikan(
+            page: page,
+            perPage: perPage,
+            search: search,
+            category: category,
+            includeNsfw: includeNsfw,
+          );
+        } catch (_) {
+          // If Jikan also fails, rethrow the original AniList 429 error cleanly.
+        }
+      }
+      rethrow;
+    }
+    final list = (data['Page']?['media'] as List<dynamic>?) ?? [];
+    final movies = list
+        .map((json) => Anime.fromAniListJson(json as Map<String, dynamic>))
+        .where((a) {
+          if (!includeNsfw && a.isNsfwContent) return false;
+          if (a.displayTitle.isEmpty ||
+              a.displayTitle.contains('(Title to be Announced)') ||
+              a.title.contains('(Title to be Announced)')) {
+            return false;
+          }
+          if (!hasSearch && category != 'upcoming') {
+            if (a.isUpcoming || a.isInTheatricalWindow) return false;
+          }
+          return true;
+        })
+        .toList();
+
+    // Include newly-premiered theatrical-window movies in Movies -> Upcoming cleanly
+    if (!hasSearch && category == 'upcoming' && page == 1) {
+      try {
+        final theatricalQuery = '''
+          query (\$perPage: Int) {
+            Page(page: 1, perPage: \$perPage) {
+              media(type: ANIME, format: MOVIE, status_in: [FINISHED, RELEASING], startDate_greater: $cutoffDateNum, ${adultFilter}sort: [START_DATE_DESC, POPULARITY_DESC]) {
+                $_mediaQuery
               }
             }
-          ''';
-          final tData = await _postQuery(theatricalQuery, {'perPage': 12});
-          final tList = (tData['Page']?['media'] as List<dynamic>?) ?? const [];
-          final seenIds = movies.map((m) => m.id).toSet();
-          for (final raw in tList.whereType<Map<String, dynamic>>()) {
-            final m = Anime.fromAniListJson(raw);
-            if (!includeNsfw && m.isNsfwContent) continue;
-            if ((m.isUpcoming || m.isInTheatricalWindow) && seenIds.add(m.id)) {
-              movies.add(m);
-            }
           }
-        } catch (_) {}
-      }
-      if (hasSearch) {
-        return SearchRelevanceHelper.filterAndRank<Anime>(
-          movies,
-          search.trim(),
-          (a) => [a.englishTitle, a.title, a.nativeTitle],
-        );
-      }
-      return movies;
-    } catch (_) {
-      return [];
+        ''';
+        final tData = await _postQuery(theatricalQuery, {'perPage': 12});
+        final tList = (tData['Page']?['media'] as List<dynamic>?) ?? const [];
+        final seenIds = movies.map((m) => m.id).toSet();
+        for (final raw in tList.whereType<Map<String, dynamic>>()) {
+          final m = Anime.fromAniListJson(raw);
+          if (!includeNsfw && m.isNsfwContent) continue;
+          if ((m.isUpcoming || m.isInTheatricalWindow) && seenIds.add(m.id)) {
+            movies.add(m);
+          }
+        }
+      } catch (_) {}
     }
+    if (hasSearch) {
+      return SearchRelevanceHelper.filterAndRank<Anime>(
+        movies,
+        search.trim(),
+        (a) => [a.englishTitle, a.title, a.nativeTitle],
+      );
+    }
+    return movies;
   }
 
   static const String _detailExtraFields = '''

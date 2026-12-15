@@ -398,6 +398,7 @@ class MangaDexService {
     final pageLimit = limit.clamp(1, 100);
 
     Future<List<MangaSummary>> fetchByRoleField(String roleField) async {
+      if (targetIds.isEmpty) return const [];
       final collected = <MangaSummary>[];
       int offset = 0;
       const int maxPages = 5;
@@ -416,7 +417,13 @@ class MangaDexService {
           final decoded = jsonDecode(mangaRes.body);
           if (decoded is! Map<String, dynamic>) break;
           final pageItems = parseMangaListJson(decoded, includeNsfw: includeNsfw);
-          collected.addAll(pageItems);
+          for (final item in pageItems) {
+            if (item.authors.isNotEmpty &&
+                !MangaDeduplicator.authorMatchesAnyAlias(allAliases, item.authors)) {
+              continue;
+            }
+            collected.add(item);
+          }
 
           final rawData = decoded['data'] as List<dynamic>? ?? const [];
           final total = (decoded['total'] as num?)?.toInt() ?? rawData.length;

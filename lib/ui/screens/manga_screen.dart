@@ -41,6 +41,7 @@ class MangaScreen extends StatefulWidget {
   final NsfwSourcesService? nsfwService;
   final AniListService? aniListService;
   final UnifiedNovelService? novelService;
+  final bool isActive;
 
   const MangaScreen({
     super.key,
@@ -55,6 +56,7 @@ class MangaScreen extends StatefulWidget {
     this.nsfwService,
     this.aniListService,
     this.novelService,
+    this.isActive = true,
   });
 
   @override
@@ -86,6 +88,7 @@ class _MangaScreenState extends State<MangaScreen> {
   bool _searchByAuthor = false;
   bool _includeNsfw = false;
   bool _didInit = false;
+  bool _pendingActivationLoad = false;
   bool _isResolvingCovers = false;
   final Set<String> _coverResolveAttempted = {};
 
@@ -121,6 +124,16 @@ class _MangaScreenState extends State<MangaScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant MangaScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActive && widget.isActive && _pendingActivationLoad) {
+      _pendingActivationLoad = false;
+      _isLoading = _source != 'following';
+      _loadData(refresh: true, emitStartState: true);
+    }
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     SettingsProvider? settings;
@@ -153,8 +166,14 @@ class _MangaScreenState extends State<MangaScreen> {
       _page = 1;
       _hasMore = true;
       _error = null;
-      _isLoading = _source != 'following';
-      _loadData(refresh: true, emitStartState: false);
+      if (widget.isActive) {
+        _pendingActivationLoad = false;
+        _isLoading = _source != 'following';
+        _loadData(refresh: true, emitStartState: false);
+      } else {
+        _pendingActivationLoad = true;
+        _isLoading = false;
+      }
     } else if (prefManga != _lastPrefManga &&
         prefManga != null &&
         validSettingsSources.contains(prefManga)) {
@@ -165,13 +184,19 @@ class _MangaScreenState extends State<MangaScreen> {
         _page = 1;
         _hasMore = true;
         _error = null;
-        _isLoading = _source != 'following';
         if (_source == 'mangakatana' &&
             _category != 'latest' &&
             _category != 'popular') {
           _category = 'latest';
         }
-        _loadData(refresh: true, emitStartState: false);
+        if (widget.isActive) {
+          _pendingActivationLoad = false;
+          _isLoading = _source != 'following';
+          _loadData(refresh: true, emitStartState: false);
+        } else {
+          _pendingActivationLoad = true;
+          _isLoading = false;
+        }
       }
     } else if (nextNsfw != _includeNsfw) {
       _includeNsfw = nextNsfw;
@@ -183,8 +208,14 @@ class _MangaScreenState extends State<MangaScreen> {
       _page = 1;
       _hasMore = true;
       _error = null;
-      _isLoading = _source != 'following';
-      _loadData(refresh: true, emitStartState: false);
+      if (widget.isActive) {
+        _pendingActivationLoad = false;
+        _isLoading = _source != 'following';
+        _loadData(refresh: true, emitStartState: false);
+      } else {
+        _pendingActivationLoad = true;
+        _isLoading = false;
+      }
     }
   }
 
@@ -1119,6 +1150,10 @@ class _MangaScreenState extends State<MangaScreen> {
                                       _buildNovelFilterChip('bunkobon', 'Bunkobon', isDark),
                                       const SizedBox(width: 8),
                                       _buildNovelFilterChip('cyrisia', 'Cyrisia', isDark),
+                                      const SizedBox(width: 8),
+                                      _buildNovelFilterChip('sway', 'Sway', isDark),
+                                      const SizedBox(width: 8),
+                                      _buildNovelFilterChip('archive_org', 'Archive.org', isDark),
                                     ]
                                   : (_source == 'comix' || _source == 'all' || _source == 'mangadex')
                                       ? [

@@ -142,7 +142,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       Text(animeProv.homeError!),
                       const SizedBox(height: 12),
                       ElevatedButton(
-                        onPressed: () => animeProv.fetchHomeData(),
+                        onPressed: () =>
+                            animeProv.fetchHomeData(forceRefresh: true),
                         style: ElevatedButton.styleFrom(
                           backgroundColor: AppColors.lemonGreen,
                         ),
@@ -157,7 +158,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     Expanded(
                       child: RefreshIndicator(
                         color: AppColors.lemonGreen,
-                        onRefresh: () => animeProv.fetchHomeData(),
+                        onRefresh: () =>
+                            animeProv.fetchHomeData(forceRefresh: true),
                         child: animeProv.homeCategory == 'all'
                             ? ListView(
                                 padding: const EdgeInsets.only(bottom: 24),

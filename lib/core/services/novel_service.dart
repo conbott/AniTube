@@ -3,6 +3,9 @@ import 'dart:typed_data';
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 import '../models/manga.dart';
+import 'archive_org_service.dart';
+import 'doh_http_client.dart';
+import 'download_service.dart';
 import 'epub_reader_service.dart';
 
 class NovelChapter {
@@ -25,10 +28,14 @@ class NovelVolume {
   final double? volumeNumber;
   final String? releaseDate;
   final String? coverImage;
-  final String sourceName; // 'animeanyway' | 'bunkobon' | 'cyrisia'
-  final String sourceBadge; // e.g. 'AnimeAnyway • FanTL', 'Bunkobon • Official', 'Cyrisia EPUB'
-  final String readerType; // 'animeanyway' | 'bunkobon_epub' | 'cyrisia_epub' | 'cyrisia_txt'
+  final String sourceName; // 'animeanyway' | 'bunkobon' | 'cyrisia' | 'sway' | 'archive_org'
+  final String sourceBadge; // e.g. 'Bunkobon • Official', 'Fan Translation • Sway', 'Internet Archive • Open EPUB'
+  final String readerType; // 'animeanyway' | 'bunkobon_epub' | 'cyrisia_epub' | 'sway_epub' | 'archive_epub' | 'cyrisia_txt' | 'external_link'
   final String? epubUrl;
+  final String? externalUrl;
+  final String? torrentUrl;
+  final bool isPdfOnly;
+  final String? downloadHostLabel;
   final Map<String, String> headers;
   final List<NovelChapter> chapters;
 
@@ -42,12 +49,60 @@ class NovelVolume {
     required this.sourceBadge,
     required this.readerType,
     this.epubUrl,
+    this.externalUrl,
+    this.torrentUrl,
+    this.isPdfOnly = false,
+    this.downloadHostLabel,
     this.headers = const {},
     this.chapters = const [],
   });
 
   bool get isEpubBacked =>
-      readerType == 'bunkobon_epub' || readerType == 'cyrisia_epub';
+      (readerType == 'bunkobon_epub' ||
+          readerType == 'cyrisia_epub' ||
+          readerType == 'sway_epub' ||
+          readerType == 'archive_epub') &&
+      epubUrl != null &&
+      epubUrl!.isNotEmpty;
+
+  bool get hasExternalFallback =>
+      !isEpubBacked && externalUrl != null && externalUrl!.isNotEmpty;
+
+  NovelVolume copyWith({
+    String? id,
+    String? title,
+    double? volumeNumber,
+    String? releaseDate,
+    String? coverImage,
+    String? sourceName,
+    String? sourceBadge,
+    String? readerType,
+    String? epubUrl,
+    String? externalUrl,
+    String? torrentUrl,
+    bool? isPdfOnly,
+    String? downloadHostLabel,
+    Map<String, String>? headers,
+    List<NovelChapter>? chapters,
+  }) {
+    return NovelVolume(
+      id: id ?? this.id,
+      title: title ?? this.title,
+      volumeNumber: volumeNumber ?? this.volumeNumber,
+      releaseDate: releaseDate ?? this.releaseDate,
+      coverImage: coverImage ?? this.coverImage,
+      sourceName: sourceName ?? this.sourceName,
+      sourceBadge: sourceBadge ?? this.sourceBadge,
+      readerType: readerType ?? this.readerType,
+      epubUrl: epubUrl ?? this.epubUrl,
+      externalUrl: externalUrl ?? this.externalUrl,
+      torrentUrl: torrentUrl ?? this.torrentUrl,
+      isPdfOnly: isPdfOnly ?? this.isPdfOnly,
+      downloadHostLabel: downloadHostLabel ?? this.downloadHostLabel,
+      headers: headers ?? this.headers,
+      chapters: chapters ?? this.chapters,
+    );
+  }
 }
 
 class NovelSeriesDetail {
@@ -68,24 +123,58 @@ class NovelSeriesDetail {
   });
 }
 
+class _SwaySeriesEntry {
+  final String id;
+  final String title;
+  final String pageUrl;
+  final String coverImage;
+  final String contentHtml;
+  final String date;
+
+  const _SwaySeriesEntry({
+    required this.id,
+    required this.title,
+    required this.pageUrl,
+    this.coverImage = '',
+    this.contentHtml = '',
+    this.date = '',
+  });
+}
+
 /// Multi-source Light Novel & Web Novel client unifying:
 /// - **Bunkobon.moe** (official/unofficial EPUBs, MAL/AniList IDs, volume-separated)
 /// - **AnimeAnyway.com** (newest fan-translations such as Classroom of the Elite Y3V5)
 /// - **Cyrisia.com** (62k+ catalog of Light Novels `.epub` + Web Novels `.txt` grouped cleanly by volumes)
+/// - **Sway Translations** (WordPress.com REST + HTML fan-translation EPUB / Google Drive mirror)
+/// - **Internet Archive** (`ArchiveOrgService` open `.epub` books)
 class UnifiedNovelService {
   static const String _ua =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+  static const String _swayWpApiUrl =
+      'https://public-api.wordpress.com/wp/v2/sites/swaytranslations.wordpress.com/pages?per_page=100';
+  static const String _swaySiteUrl = 'https://swaytranslations.wordpress.com/';
 
   static const String _defaultAaSanityPrefix =
       'https://cdn.sanity.io/images/m1xj6lbt/production';
 
   final http.Client _client;
+  final ArchiveOrgService _archiveOrg;
   List<dynamic>? _cyrisiaTitlesCache;
   List<NovelVolume>? _animeAnywayVolumesCache;
+  List<_SwaySeriesEntry>? _swaySeriesCache;
   String _aaSanityImagePrefix = _defaultAaSanityPrefix;
   final Map<String, ({NovelVolume? volume, String seriesTitle})> _aaSeriesIndex = {};
 
-  UnifiedNovelService({http.Client? client}) : _client = client ?? http.Client();
+  UnifiedNovelService({
+    http.Client? client,
+    ArchiveOrgService? archiveService,
+  })  : _client = client ?? DohHttpClient(),
+        _archiveOrg = archiveService ??
+            ArchiveOrgService(
+              client: client ?? DohHttpClient(),
+              retryDelay: Duration.zero,
+            );
 
   static String normTitle(String s) =>
       s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
@@ -107,12 +196,12 @@ class UnifiedNovelService {
   }
 
   /// Browse / Search Light Novels across AnimeAnyway, Bunkobon (Official + Unofficial),
-  /// and Cyrisia.
+  /// Cyrisia, Sway Translations, and Internet Archive.
   Future<List<MangaSummary>> browseNovels({
     String query = '',
     int page = 1,
     int limit = 24,
-    String sourceFilter = 'all', // 'all' | 'bunkobon' | 'cyrisia' | 'animeanyway'
+    String sourceFilter = 'all', // 'all' | 'bunkobon' | 'cyrisia' | 'animeanyway' | 'sway' | 'archive_org'
     bool includeNsfw = false,
   }) async {
     final q = query.trim();
@@ -132,6 +221,8 @@ class UnifiedNovelService {
     List<MangaSummary> aaHits = const [];
     List<MangaSummary> bkHits = const [];
     List<MangaSummary> cyHits = const [];
+    List<MangaSummary> swHits = const [];
+    List<MangaSummary> iaHits = const [];
 
     final futures = <Future<void>>[];
 
@@ -163,13 +254,30 @@ class UnifiedNovelService {
         } catch (_) {}
       }());
     }
+    if ((sourceFilter == 'sway' || (sourceFilter == 'all' && q.isNotEmpty)) &&
+        page == 1) {
+      futures.add(() async {
+        try {
+          swHits = await _browseSwaySeries(query: q);
+        } catch (_) {}
+      }());
+    }
+    if (sourceFilter == 'archive_org' ||
+        (sourceFilter == 'all' && q.isNotEmpty && page == 1)) {
+      futures.add(() async {
+        try {
+          final items = await _archiveOrg.searchTexts(q, rows: limit, page: page);
+          iaHits = items.map((e) => e.toMangaSummary()).toList();
+        } catch (_) {}
+      }());
+    }
 
     await Future.wait(futures);
 
-    // When searching, prioritize direct AnimeAnyway hits (e.g. COTE Y3V5), then Bunkobon, then Cyrisia.
+    // When searching, prioritize direct AnimeAnyway hits, then Bunkobon, Cyrisia, Sway, Archive.
     // Otherwise interleave Bunkobon + Cyrisia + AnimeAnyway evenly.
-    if (q.isNotEmpty) {
-      for (final item in [...aaHits, ...bkHits, ...cyHits]) {
+    if (q.isNotEmpty || sourceFilter == 'sway' || sourceFilter == 'archive_org') {
+      for (final item in [...aaHits, ...bkHits, ...cyHits, ...swHits, ...iaHits]) {
         addUnique(item);
       }
     } else {
@@ -440,14 +548,470 @@ class UnifiedNovelService {
     }).toList();
   }
 
+  /// Rewrites Google Drive share URLs (`/file/d/{id}/view`, `?id={id}`)
+  /// into direct export download URLs. Returns `null` if not a Drive link.
+  static String? resolveGoogleDriveDirectUrl(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return null;
+    final host = uri.host.toLowerCase();
+    if (!host.contains('drive.google.com') &&
+        !host.contains('docs.google.com') &&
+        !host.contains('drive.usercontent.google.com')) {
+      return null;
+    }
+
+    final fileDMatch = RegExp(r'/file/d/([a-zA-Z0-9_-]+)').firstMatch(uri.path);
+    final id = fileDMatch?.group(1) ?? uri.queryParameters['id']?.trim();
+    if (id == null || id.isEmpty) return null;
+    return 'https://drive.google.com/uc?export=download&id=$id';
+  }
+
+  /// Classifies a volume link from Sway Translations into either a native EPUB
+  /// download (`sway_epub`) or an external fallback (`MEGA`, `MediaFire`, `PDF`, etc.).
+  static ({String? epubUrl, String? externalUrl, bool isPdfOnly, String? hostLabel})
+      classifySwayLink(String url, String linkText) {
+    final trimmed = url.trim();
+    final lowerUrl = trimmed.toLowerCase();
+    final pathNoQuery = lowerUrl.split('?').first.split('#').first;
+    final lowerText = linkText.toLowerCase();
+
+    final driveDirect = resolveGoogleDriveDirectUrl(trimmed);
+    if (driveDirect != null) {
+      final isExplicitPdf =
+          RegExp(r'\bpdf\b').hasMatch(lowerText) && !lowerText.contains('epub');
+      if (isExplicitPdf) {
+        return (
+          epubUrl: null,
+          externalUrl: trimmed,
+          isPdfOnly: true,
+          hostLabel: 'PDF',
+        );
+      }
+      return (
+        epubUrl: driveDirect,
+        externalUrl: null,
+        isPdfOnly: false,
+        hostLabel: 'Google Drive EPUB',
+      );
+    }
+
+    if (pathNoQuery.endsWith('.epub')) {
+      return (
+        epubUrl: trimmed,
+        externalUrl: null,
+        isPdfOnly: false,
+        hostLabel: 'Direct EPUB',
+      );
+    }
+
+    if (pathNoQuery.endsWith('.pdf')) {
+      return (
+        epubUrl: null,
+        externalUrl: trimmed,
+        isPdfOnly: true,
+        hostLabel: 'PDF',
+      );
+    }
+
+    String hostLabel = 'External Link';
+    if (lowerUrl.contains('mega.nz') || lowerUrl.contains('mega.co.nz')) {
+      hostLabel = 'MEGA';
+    } else if (lowerUrl.contains('mediafire.com')) {
+      hostLabel = 'MediaFire';
+    } else if (lowerUrl.contains('1fichier.com')) {
+      hostLabel = '1Fichier';
+    } else if (lowerUrl.contains('workupload.com')) {
+      hostLabel = 'Workupload';
+    } else if (RegExp(r'\bpdf\b').hasMatch(lowerText) &&
+        !lowerText.contains('epub')) {
+      hostLabel = 'PDF';
+    }
+    return (
+      epubUrl: null,
+      externalUrl: trimmed,
+      isPdfOnly: hostLabel == 'PDF',
+      hostLabel: hostLabel,
+    );
+  }
+
+  static bool _isLikelyNonVolumeNavLink(String url, String label) {
+    final lower = url.toLowerCase();
+    if (lower.isEmpty ||
+        lower.startsWith('#') ||
+        lower.startsWith('mailto:') ||
+        lower.startsWith('javascript:')) {
+      return true;
+    }
+    if (lower.contains('wordpress.com') ||
+        lower.contains('swaytranslations.wordpress.com') ||
+        lower.contains('ko-fi.com') ||
+        lower.contains('patreon.com') ||
+        lower.contains('discord.gg') ||
+        lower.contains('discord.com') ||
+        lower.contains('twitter.com') ||
+        lower.contains('x.com/')) {
+      if (!lower.endsWith('.epub') && !lower.endsWith('.pdf')) {
+        return true;
+      }
+    }
+    final cleanLabel = label.trim().toLowerCase();
+    if (cleanLabel == 'home' ||
+        cleanLabel == 'about' ||
+        cleanLabel == 'donate' ||
+        cleanLabel == 'discord' ||
+        cleanLabel == 'skip to content') {
+      return true;
+    }
+    return false;
+  }
+
+  /// Parses a Sway Translations WordPress page HTML into volume entries,
+  /// labeling them `Fan Translation • Sway` and resolving Google Drive / EPUB / external links.
+  static List<NovelVolume> parseSwayPageHtml({
+    required String html,
+    required String seriesTitle,
+    String? pageUrl,
+    String? coverImage,
+    String? releaseDate,
+  }) {
+    if (html.trim().isEmpty) return const [];
+    final doc = html_parser.parse(html);
+    final root = doc.querySelector('.entry-content, article, main') ?? doc.body ?? doc.documentElement;
+    if (root == null) return const [];
+
+    String? resolvedCover = coverImage;
+    if (resolvedCover == null || resolvedCover.isEmpty) {
+      for (final img in root.querySelectorAll('img')) {
+        final src = (img.attributes['src'] ?? img.attributes['data-src'] ?? '').trim();
+        if (src.startsWith('http') &&
+            !src.contains('gravatar') &&
+            !src.contains('emoji')) {
+          resolvedCover = src;
+          break;
+        }
+      }
+    }
+
+    final collected = <NovelVolume>[];
+    final anchors = root.querySelectorAll('a[href]');
+    String lastHeading = '';
+
+    // Track preceding heading for links when possible
+    final allElements = root.querySelectorAll('h1, h2, h3, h4, p, li, a');
+    final elementHeading = <Object, String>{};
+    for (final el in allElements) {
+      final tag = (el.localName ?? '').toLowerCase();
+      if (tag == 'h1' || tag == 'h2' || tag == 'h3' || tag == 'h4') {
+        final t = el.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (t.isNotEmpty) lastHeading = t;
+      } else if (tag == 'a') {
+        elementHeading[el] = lastHeading;
+      }
+    }
+
+    for (final a in anchors) {
+      final rawHref = (a.attributes['href'] ?? '').trim();
+      if (_isLikelyNonVolumeNavLink(rawHref, a.text)) continue;
+
+      final anchorText = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final parentText =
+          a.parent?.text.replaceAll(RegExp(r'\s+'), ' ').trim() ?? '';
+      final heading = elementHeading[a] ?? '';
+
+      String combinedLabel = anchorText;
+      if (extractVolumeNumber(combinedLabel) == null &&
+          extractVolumeNumber(parentText) != null &&
+          parentText.length <= 120) {
+        combinedLabel = parentText;
+      } else if (extractVolumeNumber(combinedLabel) == null &&
+          extractVolumeNumber(heading) != null) {
+        combinedLabel = heading;
+      }
+
+      final lowerHref = rawHref.toLowerCase();
+      final lowerCombo = '$anchorText $parentText'.toLowerCase();
+      final isRelevantDownload = lowerHref.contains('drive.google.com') ||
+          lowerHref.contains('docs.google.com') ||
+          lowerHref.contains('.epub') ||
+          lowerHref.contains('.pdf') ||
+          lowerHref.contains('mega.nz') ||
+          lowerHref.contains('mega.co.nz') ||
+          lowerHref.contains('mediafire.com') ||
+          lowerHref.contains('1fichier.com') ||
+          lowerHref.contains('workupload.com') ||
+          lowerCombo.contains('epub') ||
+          lowerCombo.contains('download') ||
+          extractVolumeNumber(combinedLabel) != null;
+      if (!isRelevantDownload) continue;
+
+      final classified = classifySwayLink(rawHref, '$anchorText $parentText');
+      final volNum = extractVolumeNumber('$combinedLabel $rawHref');
+      var cleanTitle = combinedLabel
+          .replaceAll(RegExp(r'\b(download|mirror|link)\b', caseSensitive: false), '')
+          .replaceAll(RegExp(r'\s*[:\-–|]+\s*$'), '')
+          .trim();
+      if (cleanTitle.isEmpty ||
+          cleanTitle.toLowerCase() == 'epub' ||
+          cleanTitle.toLowerCase() == 'pdf' ||
+          cleanTitle.toLowerCase() == 'google drive' ||
+          cleanTitle.toLowerCase() == 'mega') {
+        cleanTitle = volNum != null
+            ? 'Volume ${_formatCanonicalVol(volNum)}'
+            : '$seriesTitle EPUB';
+      }
+
+      collected.add(NovelVolume(
+        id: 'sway_${normTitle(seriesTitle)}_${volNum != null ? _formatCanonicalVol(volNum) : rawHref.hashCode}',
+        title: cleanTitle,
+        volumeNumber: volNum,
+        releaseDate: releaseDate,
+        coverImage: resolvedCover,
+        sourceName: 'sway',
+        sourceBadge: 'Fan Translation • Sway',
+        readerType: classified.epubUrl != null ? 'sway_epub' : 'external_link',
+        epubUrl: classified.epubUrl,
+        externalUrl: classified.externalUrl,
+        isPdfOnly: classified.isPdfOnly,
+        downloadHostLabel: classified.hostLabel,
+        headers: const {'User-Agent': _ua},
+      ));
+    }
+
+    // If a single volume row had both Drive/EPUB and MEGA/PDF links, keep native EPUB per volume
+    final byVol = <String, NovelVolume>{};
+    for (final v in collected) {
+      final key = v.volumeNumber != null
+          ? 'vol:${_formatCanonicalVol(v.volumeNumber!)}'
+          : 'title:${normTitle(v.title)}';
+      final prev = byVol[key];
+      if (prev == null || (!prev.isEpubBacked && v.isEpubBacked)) {
+        byVol[key] = v;
+      }
+    }
+    return byVol.values.toList();
+  }
+
+  static String _formatCanonicalVol(double v) {
+    if ((v - v.roundToDouble()).abs() < 0.0001) {
+      return v.round().toString();
+    }
+    return v.toString();
+  }
+
+  static int _volumeSourcePriority(NovelVolume v) {
+    if (v.hasExternalFallback) return 0;
+    if (v.sourceName == 'archive_org') return 1;
+    if (v.sourceName == 'sway') return 2;
+    if (v.sourceName == 'cyrisia') return v.isEpubBacked ? 3 : 2;
+    if (v.sourceName == 'bunkobon' && v.sourceBadge.contains('FanTL')) return 3;
+    if (v.sourceName == 'animeanyway') return 4;
+    if (v.sourceName == 'bunkobon') return 5; // Official
+    return 2;
+  }
+
+  /// Merges and deduplicates volumes across Official, AnimeAnyway, Cyrisia, Sway,
+  /// and Internet Archive by canonical volume number / normalized title, keeping
+  /// higher-priority Official / readable editions when overlap occurs.
+  static List<NovelVolume> mergeAndDeduplicateVolumes(List<NovelVolume> all) {
+    final merged = <String, NovelVolume>{};
+    for (final v in all) {
+      final key = v.volumeNumber != null
+          ? 'vol:${_formatCanonicalVol(v.volumeNumber!)}'
+          : 'title:${normTitle(v.title)}';
+      final prev = merged[key];
+      if (prev == null) {
+        merged[key] = v;
+        continue;
+      }
+      final pPrev = _volumeSourcePriority(prev);
+      final pCurr = _volumeSourcePriority(v);
+      if (pCurr > pPrev) {
+        merged[key] = v.copyWith(
+          torrentUrl: v.torrentUrl ?? prev.torrentUrl,
+          coverImage: (v.coverImage != null && v.coverImage!.isNotEmpty)
+              ? v.coverImage
+              : prev.coverImage,
+          releaseDate: v.releaseDate ?? prev.releaseDate,
+        );
+      } else {
+        merged[key] = prev.copyWith(
+          torrentUrl: prev.torrentUrl ?? v.torrentUrl,
+          coverImage: (prev.coverImage != null && prev.coverImage!.isNotEmpty)
+              ? prev.coverImage
+              : v.coverImage,
+          releaseDate: prev.releaseDate ?? v.releaseDate,
+        );
+      }
+    }
+    return merged.values.toList();
+  }
+
+  Future<List<_SwaySeriesEntry>> _fetchSwaySeriesIndex() async {
+    if (_swaySeriesCache != null) {
+      return _swaySeriesCache!;
+    }
+
+    final entries = <_SwaySeriesEntry>[];
+    // 1. Primary: Unauthenticated WordPress.com REST API
+    try {
+      final res = await _client
+          .get(Uri.parse(_swayWpApiUrl), headers: const {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 12));
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(utf8.decode(res.bodyBytes, allowMalformed: true));
+        if (decoded is List) {
+          for (final raw in decoded.whereType<Map<String, dynamic>>()) {
+            final rawTitle = (raw['title']?['rendered'] ?? '').toString();
+            final title = html_parser.parseFragment(rawTitle).text?.trim() ?? '';
+            final contentHtml = (raw['content']?['rendered'] ?? '').toString();
+            final pageUrl = (raw['link'] ?? '').toString().trim();
+            final id = (raw['id'] ?? title.hashCode).toString();
+            final date = (raw['modified'] ?? raw['date'] ?? '')
+                .toString()
+                .split('T')
+                .first
+                .trim();
+            final lowerTitle = title.toLowerCase();
+            if (title.isEmpty ||
+                contentHtml.trim().isEmpty ||
+                lowerTitle == 'about' ||
+                lowerTitle == 'home' ||
+                lowerTitle == 'contact' ||
+                lowerTitle == 'faq') {
+              continue;
+            }
+            String cover = '';
+            final jetpackImg = (raw['jetpack_featured_media_url'] ?? '').toString().trim();
+            if (jetpackImg.startsWith('http')) {
+              cover = jetpackImg;
+            } else {
+              final imgMatch = RegExp(
+                r'<img[^>]+src=["\x27](https?://[^"\x27]+)["\x27]',
+                caseSensitive: false,
+              ).firstMatch(contentHtml);
+              if (imgMatch != null) cover = imgMatch.group(1)!;
+            }
+            entries.add(_SwaySeriesEntry(
+              id: id,
+              title: title,
+              pageUrl: pageUrl.isNotEmpty ? pageUrl : _swaySiteUrl,
+              coverImage: cover,
+              contentHtml: contentHtml,
+              date: date,
+            ));
+          }
+          if (entries.isNotEmpty) {
+            _swaySeriesCache = entries;
+            return entries;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 2. Fallback: Direct HTML fetch from Sway Translations site
+    try {
+      final homeRes = await _client
+          .get(Uri.parse(_swaySiteUrl), headers: const {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 12));
+      if (homeRes.statusCode == 200) {
+        final doc = html_parser.parse(utf8.decode(homeRes.bodyBytes, allowMalformed: true));
+        final seenUrls = <String>{};
+        final pageCandidates = <({String title, String url})>[];
+        for (final a in doc.querySelectorAll('a[href*="swaytranslations.wordpress.com"]')) {
+          final href = (a.attributes['href'] ?? '').trim();
+          final text = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+          if (href.isEmpty || text.length < 3) continue;
+          final lower = text.toLowerCase();
+          if (lower == 'home' || lower == 'about' || lower == 'sway translations') {
+            continue;
+          }
+          final uri = Uri.tryParse(href);
+          if (uri == null || uri.pathSegments.where((s) => s.isNotEmpty).isEmpty) {
+            continue;
+          }
+          if (seenUrls.add(href)) {
+            pageCandidates.add((title: text, url: href));
+          }
+        }
+
+        final fetchedPages = await Future.wait(
+          pageCandidates.take(15).map((cand) async {
+            try {
+              final pRes = await _client
+                  .get(Uri.parse(cand.url), headers: const {'User-Agent': _ua})
+                  .timeout(const Duration(seconds: 10));
+              if (pRes.statusCode != 200) return null;
+              return _SwaySeriesEntry(
+                id: cand.url.hashCode.toString(),
+                title: cand.title,
+                pageUrl: cand.url,
+                contentHtml: utf8.decode(pRes.bodyBytes, allowMalformed: true),
+              );
+            } catch (_) {
+              return null;
+            }
+          }),
+        );
+        for (final p in fetchedPages.whereType<_SwaySeriesEntry>()) {
+          entries.add(p);
+        }
+        _swaySeriesCache = entries;
+      }
+    } catch (_) {}
+
+    return entries;
+  }
+
+  Future<List<MangaSummary>> _browseSwaySeries({String query = ''}) async {
+    final entries = await _fetchSwaySeriesIndex();
+    final qNorm = normTitle(query);
+    final out = <MangaSummary>[];
+    for (final e in entries) {
+      final tNorm = normTitle(e.title);
+      if (qNorm.isNotEmpty &&
+          !tNorm.contains(qNorm) &&
+          !qNorm.contains(tNorm) &&
+          !e.title.toLowerCase().contains(query.toLowerCase())) {
+        continue;
+      }
+      out.add(MangaSummary(
+        id: 'sway_${e.id}',
+        title: e.title,
+        url: e.pageUrl,
+        coverImage: e.coverImage,
+        latestChapter: 'Fan Translation • Sway',
+        status: 'Fan Translation',
+        source: 'novel',
+        type: 'novel',
+        updatedAt: e.date,
+      ));
+    }
+    return out;
+  }
+
   /// Fetches full Light Novel details & cleanly **volume-grouped** entries
-  /// merging AnimeAnyway (latest fan-translated volumes), Bunkobon, and Cyrisia.
+  /// merging Official Bunkobon, AnimeAnyway, Cyrisia, Sway Translations, and Internet Archive.
   Future<NovelSeriesDetail> getNovelDetail(MangaSummary summary) async {
     final targetNorm = normTitle(summary.title);
     final volumes = <NovelVolume>[];
     final sourcesUsed = <String>[];
-    String description = '';
-    List<String> authors = const [];
+    String primaryDescription = '';
+    String archiveDescription = '';
+    final mergedAuthors = <String>[];
+    final seenAuthorKeys = <String>{};
+    void addAuthors(Iterable<String> list) {
+      for (final a in list) {
+        final clean = a.trim();
+        if (clean.isEmpty) continue;
+        if (seenAuthorKeys.add(clean.toLowerCase())) {
+          mergedAuthors.add(clean);
+        }
+      }
+    }
+
+    addAuthors(summary.authors);
     List<String> genres = const [];
     int? malId = summary.malId;
     String coverImage = summary.coverImage;
@@ -506,19 +1070,18 @@ class UnifiedNovelService {
             final lang = idx == 0 ? 'en' : 'ut';
             final data = jsonDecode(res.body) as Map<String, dynamic>;
             if (malId == null && data['mal_id'] is int) malId = data['mal_id'] as int;
-            if (description.isEmpty) {
+            if (primaryDescription.isEmpty) {
               final rawDesc = (data['book_description']?['description'] ?? data['description'] ?? '').toString();
               if (rawDesc.trim().isNotEmpty) {
-                description = rawDesc.replaceAll(RegExp(r'\[From [^\]]+\]\([^)]+\)'), '').trim();
+                primaryDescription = rawDesc.replaceAll(RegExp(r'\[From [^\]]+\]\([^)]+\)'), '').trim();
               }
             }
-            if (authors.isEmpty && data['staff'] is List) {
-              authors = (data['staff'] as List)
-                  .whereType<Map<String, dynamic>>()
-                  .map((s) => (s['name'] ?? s['name_en'] ?? '').toString())
-                  .where((n) => n.isNotEmpty)
-                  .toSet()
-                  .toList();
+            if (data['staff'] is List) {
+              addAuthors(
+                (data['staff'] as List)
+                    .whereType<Map<String, dynamic>>()
+                    .map((s) => (s['name'] ?? s['name_en'] ?? '').toString()),
+              );
             }
             if (coverImage.isEmpty) {
               coverImage = 'https://bunkobon.moe/data/official/covers/$rid.webp';
@@ -574,10 +1137,91 @@ class UnifiedNovelService {
       } catch (_) {}
     }());
 
+    // 4. Check Sway Translations WP REST + HTML fan translations
+    tasks.add(() async {
+      try {
+        final swayIndex = await _fetchSwaySeriesIndex();
+        for (final entry in swayIndex) {
+          final eNorm = normTitle(entry.title);
+          final matches = summary.id == 'sway_${entry.id}' ||
+              eNorm == targetNorm ||
+              (targetNorm.length >= 6 &&
+                  (eNorm.contains(targetNorm) || targetNorm.contains(eNorm)));
+          if (!matches) continue;
+          final parsedVols = parseSwayPageHtml(
+            html: entry.contentHtml,
+            seriesTitle: entry.title,
+            pageUrl: entry.pageUrl,
+            coverImage: entry.coverImage.isNotEmpty ? entry.coverImage : coverImage,
+          );
+          if (parsedVols.isNotEmpty) {
+            volumes.addAll(parsedVols);
+            if (!sourcesUsed.contains('Sway Translations')) {
+              sourcesUsed.add('Sway Translations');
+            }
+          }
+        }
+      } catch (_) {}
+    }());
+
+    // 5. Check Internet Archive open EPUB books (`mediatype:texts`)
+    tasks.add(() async {
+      try {
+        ArchiveTextDetail? detail;
+        if (summary.id.startsWith('ia_')) {
+          detail = await _archiveOrg.getTextItemFiles(summary.id);
+        } else if (summary.title.trim().length >= 3) {
+          final hits = await _archiveOrg.searchTexts(summary.title, rows: 3, page: 1);
+          for (final h in hits) {
+            final hNorm = normTitle(h.title);
+            if (hNorm == targetNorm ||
+                (targetNorm.length >= 6 &&
+                    (hNorm.contains(targetNorm) || targetNorm.contains(hNorm)))) {
+              detail = await _archiveOrg.getTextItemFiles(h.identifier);
+              if (detail != null && detail.epubFiles.isNotEmpty) break;
+            }
+          }
+        }
+        if (detail != null && detail.epubFiles.isNotEmpty) {
+          if (archiveDescription.isEmpty && detail.item.description.isNotEmpty) {
+            archiveDescription = detail.item.description;
+          }
+          addAuthors(detail.item.creators);
+          if (coverImage.isEmpty) {
+            coverImage = detail.item.coverUrl;
+          }
+          final torrent = detail.primaryTorrentUrl;
+          for (final epub in detail.epubFiles) {
+            final volTitle = epub.displayTitle.isNotEmpty
+                ? epub.displayTitle
+                : detail.item.title;
+            volumes.add(NovelVolume(
+              id: 'ia_epub_${detail.item.identifier}_${epub.name.hashCode}',
+              title: volTitle,
+              volumeNumber: epub.volumeNumber ?? extractVolumeNumber(volTitle),
+              releaseDate: detail.item.date.isNotEmpty ? detail.item.date : null,
+              coverImage: detail.item.coverUrl,
+              sourceName: 'archive_org',
+              sourceBadge: 'Internet Archive • Open EPUB',
+              readerType: 'archive_epub',
+              epubUrl: epub.url,
+              torrentUrl: torrent,
+              headers: const {'User-Agent': _ua},
+            ));
+          }
+          if (!sourcesUsed.contains('Internet Archive')) {
+            sourcesUsed.add('Internet Archive');
+          }
+        }
+      } catch (_) {}
+    }());
+
     await Future.wait(tasks);
 
-    // Sort volumes with newest release / highest volume number first cleanly, deduplicating close v2 duplicates
-    volumes.sort((a, b) {
+    final merged = mergeAndDeduplicateVolumes(volumes);
+
+    // Sort volumes with newest release / highest volume number first cleanly
+    merged.sort((a, b) {
       final ad = a.releaseDate ?? '';
       final bd = b.releaseDate ?? '';
       if (ad.isNotEmpty && bd.isNotEmpty && ad != bd) {
@@ -589,16 +1233,20 @@ class UnifiedNovelService {
       return b.title.compareTo(a.title);
     });
 
+    final finalDescription = primaryDescription.isNotEmpty
+        ? primaryDescription
+        : archiveDescription;
+
     return NovelSeriesDetail(
       summary: summary.copyWith(
         malId: malId,
         coverImage: coverImage,
-        authors: authors.isNotEmpty ? authors : summary.authors,
+        authors: mergedAuthors.isNotEmpty ? mergedAuthors : summary.authors,
       ),
-      authors: authors,
-      description: description,
+      authors: mergedAuthors,
+      description: finalDescription,
       genres: genres,
-      volumes: volumes,
+      volumes: merged,
       sourcesUsed: sourcesUsed,
     );
   }
@@ -671,16 +1319,137 @@ class UnifiedNovelService {
     return vols;
   }
 
-  /// Downloads & parses all chapters inside a volume (EPUB or AnimeAnyway/Cyrisia web volume).
-  Future<List<EpubChapterSection>> loadVolumeChapters(NovelVolume volume) async {
-    if (volume.isEpubBacked && volume.epubUrl != null) {
-      final res = await _client
-          .get(Uri.parse(volume.epubUrl!), headers: volume.headers.isNotEmpty ? volume.headers : const {'User-Agent': _ua})
-          .timeout(const Duration(seconds: 40));
-      if (res.statusCode != 200 || res.bodyBytes.isEmpty) {
-        throw Exception('Failed to download volume EPUB (HTTP ${res.statusCode})');
+  static bool _isZipMagic(List<int> bytes) =>
+      bytes.length >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B;
+
+  /// Parses Google Drive's virus-scan HTML warning page and returns the confirmed
+  /// direct download URL (carrying `confirm`/`uuid`/`id`), or `null` if not found.
+  static String? parseGoogleDriveConfirmUrl(String html, String originalUrl) {
+    final doc = html_parser.parse(html);
+    final form = doc.querySelector('form#download-form, form[action*="drive"]');
+    if (form != null) {
+      final action = (form.attributes['action'] ?? '').trim();
+      final base = action.isNotEmpty
+          ? Uri.parse(originalUrl).resolve(action)
+          : Uri.parse('https://drive.usercontent.google.com/download');
+      final params = Map<String, String>.from(base.queryParameters);
+      for (final input in form.querySelectorAll('input')) {
+        final name = (input.attributes['name'] ?? '').trim();
+        final value = (input.attributes['value'] ?? '').trim();
+        if (name.isNotEmpty) {
+          params[name] = value;
+        }
       }
-      return EpubReaderService.parseEpubBytes(Uint8List.fromList(res.bodyBytes));
+      if (params.isNotEmpty) {
+        return base.replace(queryParameters: params).toString();
+      }
+    }
+
+    final confirmMatch = RegExp(
+      r'href=["\x27]([^"\x27]*confirm=[^"\x27]+)["\x27]',
+      caseSensitive: false,
+    ).firstMatch(html);
+    if (confirmMatch != null) {
+      final rawHref = html_parser.parseFragment(confirmMatch.group(1)!).text ?? '';
+      if (rawHref.isNotEmpty) {
+        return Uri.parse(originalUrl).resolve(rawHref).toString();
+      }
+    }
+
+    final tokenMatch = RegExp(r'confirm=([0-9A-Za-z_-]+)').firstMatch(html);
+    final uuidMatch = RegExp(r'uuid=([0-9A-Za-z_-]+)').firstMatch(html);
+    if (tokenMatch != null) {
+      final orig = Uri.tryParse(originalUrl);
+      final id = orig?.queryParameters['id'];
+      if (id != null && id.isNotEmpty) {
+        return Uri.https('drive.usercontent.google.com', '/download', {
+          'id': id,
+          'export': 'download',
+          'confirm': tokenMatch.group(1)!,
+          if (uuidMatch != null) 'uuid': uuidMatch.group(1)!,
+        }).toString();
+      }
+    }
+    return null;
+  }
+
+  /// Downloads EPUB bytes from [rawUrl], handling Google Drive share links and
+  /// virus-scan HTML confirmation pages automatically.
+  Future<Uint8List> downloadEpubBytes(
+    String rawUrl, {
+    Map<String, String> headers = const {},
+  }) async {
+    final targetUrl = resolveGoogleDriveDirectUrl(rawUrl) ?? rawUrl;
+    final baseHeaders = Map<String, String>.from(
+      headers.isNotEmpty ? headers : const {'User-Agent': _ua},
+    );
+
+    final res = await _client
+        .get(Uri.parse(targetUrl), headers: baseHeaders)
+        .timeout(const Duration(seconds: 40));
+    if (res.statusCode != 200 || res.bodyBytes.isEmpty) {
+      throw Exception('Failed to download volume EPUB (HTTP ${res.statusCode})');
+    }
+
+    if (_isZipMagic(res.bodyBytes)) {
+      return Uint8List.fromList(res.bodyBytes);
+    }
+
+    final contentType = (res.headers['content-type'] ?? '').toLowerCase();
+    final bodyPreview = utf8.decode(res.bodyBytes, allowMalformed: true);
+    if (contentType.contains('text/html') ||
+        bodyPreview.trimLeft().startsWith('<')) {
+      final confirmUrl = parseGoogleDriveConfirmUrl(bodyPreview, targetUrl);
+      if (confirmUrl != null) {
+        final followHeaders = Map<String, String>.from(baseHeaders);
+        final rawCookie = res.headers['set-cookie'];
+        if (rawCookie != null && rawCookie.isNotEmpty) {
+          final cookiePairs = rawCookie
+              .split(RegExp(r',(?=[^ ;]+=)'))
+              .map((c) => c.split(';').first.trim())
+              .where((c) => c.isNotEmpty)
+              .join('; ');
+          if (cookiePairs.isNotEmpty) {
+            followHeaders['Cookie'] = cookiePairs;
+          }
+        }
+        final confirmRes = await _client
+            .get(Uri.parse(confirmUrl), headers: followHeaders)
+            .timeout(const Duration(seconds: 40));
+        if (confirmRes.statusCode == 200 &&
+            confirmRes.bodyBytes.isNotEmpty &&
+            _isZipMagic(confirmRes.bodyBytes)) {
+          return Uint8List.fromList(confirmRes.bodyBytes);
+        }
+      }
+      throw Exception('Downloaded response was an HTML page instead of an EPUB.');
+    }
+
+    return Uint8List.fromList(res.bodyBytes);
+  }
+
+  /// Parses & loads all chapters inside a volume (either from a local offline `.epub`
+  /// file or Android `content://` URI when [localFilePath] is supplied, or over HTTPS).
+  Future<List<EpubChapterSection>> loadVolumeChapters(
+    NovelVolume volume, {
+    String? localFilePath,
+  }) async {
+    if (localFilePath != null && localFilePath.isNotEmpty) {
+      if (localFilePath.startsWith('content://') ||
+          await DownloadService.readOfflineEpubBytes(localFilePath)
+              .then((b) => b.isNotEmpty)
+              .catchError((_) => false)) {
+        final bytes = await DownloadService.readOfflineEpubBytes(localFilePath);
+        return EpubReaderService.parseEpubBytes(bytes);
+      }
+    }
+
+    if (volume.isEpubBacked && volume.epubUrl != null) {
+      final bytes = await downloadEpubBytes(
+        volume.epubUrl!,
+        headers: volume.headers,
+      );
+      return EpubReaderService.parseEpubBytes(bytes);
     }
 
     // Chapter-list volume (AnimeAnyway or Cyrisia txt)

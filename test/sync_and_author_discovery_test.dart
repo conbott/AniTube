@@ -1081,6 +1081,388 @@ void main() {
         expect(find.text('Unrelated XComic Directory Leak'), findsNothing);
       },
     );
+
+    test(
+      'MangaKatana /author/... scopes strictly to direct #book_list > .item children, ignores #hot_book / sidebars, and rejects homepage redirects',
+      () async {
+        const mkAuthorWithSidebarsHtml = '''
+          <html>
+            <head>
+              <title>Nisio Isin Manga List</title>
+              <link rel="canonical" href="https://mangakatana.com/author/nisio-isin.42" />
+            </head>
+            <body>
+              <div id="book_list">
+                <h1 class="heading">Author: Nisio Isin</h1>
+                <div class="item" data-id="mk-101">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/katanagatari.101">Katanagatari</a></h3>
+                  <div class="wrap_img"><img data-src="https://mangakatana.com/imgs/kata.jpg" /></div>
+                </div>
+                <div class="item" data-id="mk-102">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/zaregoto.102">Zaregoto Series</a></h3>
+                  <div class="wrap_img"><img data-src="https://mangakatana.com/imgs/zare.jpg" /></div>
+                </div>
+              </div>
+              <div id="hot_book">
+                <div class="item" data-id="901">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/tonikaku-cawaii.901">Tonikaku Cawaii</a></h3>
+                </div>
+              </div>
+              <div id="hot_update">
+                <div class="item" data-id="902">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/dungeon-odyssey.902">Dungeon Odyssey</a></h3>
+                </div>
+              </div>
+              <aside id="sidebar">
+                <div class="item" data-id="903">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/sidebar-leak.903">Sidebar Trending Leak</a></h3>
+                </div>
+              </aside>
+            </body>
+          </html>
+        ''';
+
+        final mk = MangaKatanaService(
+          client: MockClient((req) async {
+            if (req.url.path == '/author/nisio-isin.42') {
+              return http.Response(mkAuthorWithSidebarsHtml, 200);
+            }
+            if (req.url.path == '/author/missing-redirect.99') {
+              return http.Response(
+                '',
+                302,
+                headers: {'Location': 'https://mangakatana.com/'},
+              );
+            }
+            if (req.url.path == '/') {
+              return http.Response('''
+                <html><body>
+                  <div id="book_list">
+                    <div class="item" data-id="901">
+                      <h3 class="title"><a href="https://mangakatana.com/manga/tonikaku-cawaii.901">Tonikaku Cawaii</a></h3>
+                    </div>
+                  </div>
+                </body></html>
+              ''', 200);
+            }
+            return http.Response('', 404);
+          }),
+        );
+
+        final authorWorks = await mk.fetchAuthorWorksByUrl(
+          'https://mangakatana.com/author/nisio-isin.42',
+          authorName: 'Nisio Isin',
+          aliasQueries: const ['Nishio Ishin', 'NISIOISIN'],
+        );
+        expect(
+          authorWorks.map((w) => w.title).toList(),
+          equals(['Katanagatari', 'Zaregoto Series']),
+        );
+        expect(
+          authorWorks.any((w) =>
+              w.title == 'Tonikaku Cawaii' ||
+              w.title == 'Dungeon Odyssey' ||
+              w.title == 'Sidebar Trending Leak'),
+          isFalse,
+        );
+
+        // HTTP 302 redirect from /author/... to homepage must return []
+        final redirectedWorks = await mk.fetchAuthorWorksByUrl(
+          'https://mangakatana.com/author/missing-redirect.99',
+          authorName: 'Missing Author',
+        );
+        expect(redirectedWorks, isEmpty);
+      },
+    );
+
+    test(
+      'MangaDex /author?name=... filters out fuzzy-matched unrelated authors and aborts /manga if no verified UUID remains',
+      () async {
+        final queriedMangaUris = <Uri>[];
+        final md = MangaDexService(
+          enableThrottle: false,
+          client: MockClient((req) async {
+            if (req.url.path == '/author') {
+              final name = (req.url.queryParameters['name'] ?? '').toLowerCase();
+              if (name.contains('kenjiro') || name.contains('hata')) {
+                return http.Response(
+                  jsonEncode({
+                    'data': [
+                      {
+                        'id': 'uuid-fuzzy-unrelated-1',
+                        'attributes': {'name': 'Hata Ken'},
+                      },
+                      {
+                        'id': 'uuid-fuzzy-unrelated-2',
+                        'attributes': {'name': 'Kenjiro Takahashi'},
+                      },
+                      {
+                        'id': 'uuid-target-hata',
+                        'attributes': {'name': 'Hata Kenjirou'},
+                      },
+                    ],
+                  }),
+                  200,
+                );
+              }
+              return http.Response(
+                jsonEncode({
+                  'data': [
+                    {
+                      'id': 'uuid-only-fuzzy',
+                      'attributes': {'name': 'Takashi Miike'},
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            if (req.url.path == '/manga') {
+              queriedMangaUris.add(req.url);
+              return http.Response(
+                jsonEncode({
+                  'data': [
+                    {
+                      'id': 'md-tonikawa',
+                      'attributes': {
+                        'title': {'en': 'Tonikaku Cawaii'},
+                        'altTitles': [],
+                        'contentRating': 'safe',
+                        'status': 'ongoing',
+                        'originalLanguage': 'ja',
+                      },
+                      'relationships': [
+                        {
+                          'type': 'author',
+                          'attributes': {'name': 'Hata Kenjirou'},
+                        },
+                      ],
+                    },
+                  ],
+                  'total': 1,
+                }),
+                200,
+              );
+            }
+            return http.Response(jsonEncode({'data': []}), 200);
+          }),
+        );
+
+        final works = await md.searchMangaByAuthor(
+          'Kenjiro Hata',
+          aliasVariants: const ['Hata Kenjiro'],
+        );
+        expect(works.map((w) => w.title).toList(), equals(['Tonikaku Cawaii']));
+        expect(queriedMangaUris, isNotEmpty);
+        for (final uri in queriedMangaUris) {
+          final authorParams = [
+            ...?uri.queryParametersAll['authors[]'],
+            ...?uri.queryParametersAll['artists[]'],
+          ];
+          expect(authorParams, equals(['uuid-target-hata']));
+          expect(authorParams, isNot(contains('uuid-fuzzy-unrelated-1')));
+          expect(authorParams, isNot(contains('uuid-fuzzy-unrelated-2')));
+        }
+
+        // When /author returns only fuzzy-matched unrelated names, /manga is never called
+        queriedMangaUris.clear();
+        final emptyWorks = await md.searchMangaByAuthor('Takashi');
+        expect(emptyWorks, isEmpty);
+        expect(queriedMangaUris, isEmpty);
+      },
+    );
+
+    test(
+      'MangaBall author search discards unrelated latest-updated manga with empty or mismatched authors',
+      () async {
+        final mb = MangaBallService(
+          client: MockClient((req) async {
+            if (req.url.path == '/api/v1/title/search') {
+              return http.Response(
+                jsonEncode({
+                  'data': [
+                    {
+                      'id': 'mb-latest-empty-author',
+                      'name': 'Dungeon Odyssey',
+                      'slug': 'dungeon-odyssey',
+                      'originalLanguage': 'ko',
+                      'status': 'ongoing',
+                      'cover': 'https://example.com/do.jpg',
+                    },
+                    {
+                      'id': 'mb-mismatched-author',
+                      'name': 'Unrelated Fantasy',
+                      'slug': 'unrelated-fantasy',
+                      'originalLanguage': 'ja',
+                      'status': 'ongoing',
+                      'cover': 'https://example.com/uf.jpg',
+                      'authors': [
+                        {'name': 'Someone Else'},
+                      ],
+                    },
+                    {
+                      'id': 'mb-mismatched-verified-title',
+                      'name': 'Bakemonogatari',
+                      'slug': 'bakemonogatari-fake',
+                      'originalLanguage': 'ja',
+                      'status': 'ongoing',
+                      'cover': 'https://example.com/bf.jpg',
+                      'authors': [
+                        {'name': 'Wrong Author'},
+                      ],
+                    },
+                    {
+                      'id': 'mb-verified-author',
+                      'name': 'Katanagatari',
+                      'slug': 'katanagatari',
+                      'originalLanguage': 'ja',
+                      'status': 'completed',
+                      'cover': 'https://example.com/kata.jpg',
+                      'authors': [
+                        {'name': 'NISIOISIN'},
+                      ],
+                    },
+                    {
+                      'id': 'mb-verified-title-only',
+                      'name': 'Medaka Box',
+                      'slug': 'medaka-box',
+                      'originalLanguage': 'ja',
+                      'status': 'completed',
+                      'cover': 'https://example.com/mb.jpg',
+                    },
+                  ],
+                }),
+                200,
+              );
+            }
+            return http.Response(jsonEncode({'data': []}), 200);
+          }),
+        );
+
+        final results = await mb.searchManga(
+          'Nisio Isin',
+          byAuthor: true,
+          aliasQueries: const ['Nishio Ishin', 'NISIOISIN'],
+          verifiedTitleKeys: {
+            MangaDeduplicator.normalizeTitle('Bakemonogatari'),
+            MangaDeduplicator.normalizeTitle('Medaka Box'),
+          },
+        );
+        expect(
+          results.map((r) => r.title).toList(),
+          equals(['Katanagatari', 'Medaka Box']),
+        );
+
+        // Without verifiedTitleKeys, empty-author latest updates are all discarded
+        final strictNoStaff = await mb.searchManga(
+          'Nisio Isin',
+          byAuthor: true,
+          aliasQueries: const ['Nishio Ishin', 'NISIOISIN'],
+        );
+        expect(strictNoStaff.map((r) => r.title).toList(), equals(['Katanagatari']));
+      },
+    );
+
+    testWidgets(
+      'AuthorWorksScreen defense-in-depth rejects mismatched non-empty authors even from dedicated endpoints and discards MangaBall latest updates',
+      (tester) async {
+        MangaImageLoader.debugHttpClient =
+            MockClient((_) async => http.Response('', 200));
+        addTearDown(() => MangaImageLoader.debugHttpClient = null);
+
+        const mkAuthorHtml = '''
+          <html>
+            <head><link rel="canonical" href="https://mangakatana.com/author/nisio-isin.42" /></head>
+            <body>
+              <div id="book_list">
+                <h1 class="heading">Author: Nisio Isin</h1>
+                <div class="item" data-id="mk-valid">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/katanagatari.55">Katanagatari</a></h3>
+                  <div class="author"><a href="/author/nisio-isin.42">Nisio Isin</a></div>
+                </div>
+                <div class="item" data-id="mk-wrong-author">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/wrong-author.66">Mismatched Co-Listing</a></h3>
+                  <div class="author"><a href="/author/other.99">Completely Different Author</a></div>
+                </div>
+              </div>
+              <div id="hot_book">
+                <div class="item" data-id="mk-hot">
+                  <h3 class="title"><a href="https://mangakatana.com/manga/tonikaku-cawaii.901">Tonikaku Cawaii</a></h3>
+                </div>
+              </div>
+            </body>
+          </html>
+        ''';
+
+        final mockClient = MockClient((req) async {
+          final url = req.url.toString();
+          if (url == 'https://mangakatana.com/author/nisio-isin.42') {
+            return http.Response(mkAuthorHtml, 200);
+          }
+          if (url.contains('mangaball.net/api/v1/title/search')) {
+            return http.Response(
+              jsonEncode({
+                'data': [
+                  {
+                    'id': 'mb-leak-1',
+                    'name': 'Dungeon Odyssey',
+                    'slug': 'dungeon-odyssey',
+                    'cover': 'https://example.com/do.jpg',
+                  },
+                  {
+                    'id': 'mb-leak-2',
+                    'name': 'Random Latest Update',
+                    'slug': 'random-latest',
+                    'cover': 'https://example.com/rl.jpg',
+                    'authors': [
+                      {'name': 'Random Author'},
+                    ],
+                  },
+                ],
+              }),
+              200,
+            );
+          }
+          if (url.contains('graphql.anilist.co')) {
+            return http.Response(jsonEncode({'data': {'Staff': null}}), 200);
+          }
+          return http.Response(jsonEncode({'data': []}), 200);
+        });
+
+        SharedPreferences.setMockInitialValues({});
+        final storage = await StorageService.init();
+        final settings = SettingsProvider(storage);
+        final bookmarks = BookmarkProvider(storage);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider.value(value: settings),
+              ChangeNotifierProvider.value(value: bookmarks),
+            ],
+            child: MaterialApp(
+              home: AuthorWorksScreen(
+                authorName: 'Nisio Isin',
+                originSource: 'mangakatana',
+                authorUrl: 'https://mangakatana.com/author/nisio-isin.42',
+                aniListService: AniListService(client: mockClient),
+                mangaDexService: MangaDexService(enableThrottle: false, client: mockClient),
+                mangaBallService: MangaBallService(client: mockClient),
+                mangaKatanaService: MangaKatanaService(client: mockClient),
+                xcomicService: XComicService(client: mockClient),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Katanagatari'), findsOneWidget);
+        expect(find.text('Mismatched Co-Listing'), findsNothing);
+        expect(find.text('Tonikaku Cawaii'), findsNothing);
+        expect(find.text('Dungeon Odyssey'), findsNothing);
+        expect(find.text('Random Latest Update'), findsNothing);
+      },
+    );
   });
 
   group('MangaBall Domain Migration & POST Redirects', () {

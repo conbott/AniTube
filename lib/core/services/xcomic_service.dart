@@ -97,6 +97,43 @@ class XComicService {
     return false;
   }
 
+  Future<({http.Response response, Uri finalUri})> _getWithRedirects(
+    Uri uri, {
+    required Map<String, String> headers,
+    Duration timeout = const Duration(seconds: 12),
+    int maxHops = 5,
+  }) async {
+    var currentUri = uri;
+    for (int hop = 0; hop <= maxHops; hop++) {
+      final req = http.Request('GET', currentUri)
+        ..headers.addAll(headers)
+        ..followRedirects = false;
+      final streamed = await _client.send(req).timeout(timeout);
+      final res = await http.Response.fromStream(streamed);
+      final effectiveUri = res.request?.url ?? currentUri;
+      final isRedirect = res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 303 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308;
+      if (!isRedirect || hop == maxHops) {
+        return (response: res, finalUri: effectiveUri);
+      }
+      String? location;
+      for (final entry in res.headers.entries) {
+        if (entry.key.toLowerCase() == 'location') {
+          location = entry.value.trim();
+          break;
+        }
+      }
+      if (location == null || location.isEmpty) {
+        return (response: res, finalUri: effectiveUri);
+      }
+      currentUri = effectiveUri.resolve(location);
+    }
+    throw StateError('Unreachable redirect state');
+  }
+
   /// Browses XComic titles via `/search?page=N`.
   Future<List<MangaSummary>> browse({
     int page = 1,
@@ -160,27 +197,33 @@ class XComicService {
       final url =
           '$baseUrl/search?word=${Uri.encodeQueryComponent(q)}${page > 1 ? '&page=$page' : ''}';
       try {
-        final res = await _client
-            .get(Uri.parse(url), headers: _headers)
-            .timeout(const Duration(seconds: 12));
+        final fetched = await _getWithRedirects(
+          Uri.parse(url),
+          headers: _headers,
+        );
+        final res = fetched.response;
         if (res.statusCode != 200) {
           lastError = 'XComic returned HTTP ${res.statusCode}. Please try again.';
           debugPrint('[XComic] search HTTP ${res.statusCode} for $url');
           return const [];
         }
-        if (byAuthor && _isFallbackDirectoryRedirect(res, expectedAuthor: q)) {
+        if (byAuthor &&
+            _isFallbackDirectoryRedirect(
+              res,
+              finalUri: fetched.finalUri,
+              expectedAuthor: q,
+            )) {
           continue;
         }
         final items = parseListHtml(res.body);
         final safe = includeNsfw ? items : items.where((m) => !m.isNsfw).toList();
         if (byAuthor) {
           // Strict fail-closed author verification on generic search: reject cards
-          // missing author metadata unless their normalized title matches a verified
-          // bibliography entry (e.g. AniList Staff media).
+          // with mismatched authors, and reject cards missing author metadata unless
+          // their normalized title matches a verified bibliography entry (e.g. AniList Staff media).
           final matched = safe.where((m) {
-            if (m.authors.isNotEmpty &&
-                MangaDeduplicator.authorMatchesAnyAlias(allAliases, m.authors)) {
-              return true;
+            if (m.authors.isNotEmpty) {
+              return MangaDeduplicator.authorMatchesAnyAlias(allAliases, m.authors);
             }
             if (verifiedTitleKeys.isNotEmpty &&
                 MangaDeduplicator.aliasKeysFor(m)
@@ -215,12 +258,13 @@ class XComicService {
 
   static bool _isFallbackDirectoryRedirect(
     http.Response res, {
+    Uri? finalUri,
     String? expectedAuthor,
   }) {
-    final finalUri = res.request?.url;
-    if (finalUri != null) {
-      final path = finalUri.path.toLowerCase();
-      final wordParam = (finalUri.queryParameters['word'] ?? '').trim();
+    final resolvedUri = finalUri ?? res.request?.url;
+    if (resolvedUri != null) {
+      final path = resolvedUri.path.toLowerCase();
+      final wordParam = (resolvedUri.queryParameters['word'] ?? '').trim();
       final isExplicitAuthorRoute = path.contains('/author/') ||
           path.contains('/writer/') ||
           (path.startsWith('/search') && wordParam.isNotEmpty);
@@ -276,9 +320,11 @@ class XComicService {
     if (targetUri == null) return const [];
 
     try {
-      final res = await _client
-          .get(targetUri, headers: _headers)
-          .timeout(const Duration(seconds: 12));
+      final fetched = await _getWithRedirects(
+        targetUri,
+        headers: _headers,
+      );
+      final res = fetched.response;
       if (res.statusCode != 200) {
         lastError = 'XComic returned HTTP ${res.statusCode}. Please try again.';
         debugPrint('[XComic] authorUrl HTTP ${res.statusCode} for $targetUrl');
@@ -293,7 +339,11 @@ class XComicService {
         for (final a in aliasQueries)
           if (a.trim().isNotEmpty) a.trim(),
       ];
-      if (_isFallbackDirectoryRedirect(res, expectedAuthor: effectiveAuthor)) {
+      if (_isFallbackDirectoryRedirect(
+        res,
+        finalUri: fetched.finalUri,
+        expectedAuthor: effectiveAuthor,
+      )) {
         return const [];
       }
 

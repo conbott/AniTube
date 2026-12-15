@@ -3,11 +3,13 @@ import '../core/models/anime.dart';
 import '../core/services/anilist_service.dart';
 import '../core/services/anisearch_service.dart';
 import '../core/services/live_action_service.dart';
+import '../core/services/storage_service.dart';
 
 class AnimeProvider with ChangeNotifier {
   final AniListService _aniListService;
   final AniSearchService _aniSearchService;
   final LiveActionService _liveActionService;
+  final StorageService? _storage;
 
   List<Anime> _trending = [];
   List<Anime> _popularSeason = [];
@@ -36,6 +38,19 @@ class AnimeProvider with ChangeNotifier {
   String _homeCategory = 'all'; // 'all', 'latest', 'trending', 'popular', 'top_rated', 'upcoming'
   bool _includeNsfw = false;
   int _searchRequestId = 0;
+  Future<void>? _homeFetchInFlight;
+  Future<void>? _moviesFetchInFlight;
+  String _moviesFetchInFlightKey = '';
+
+  static String formatLoadError(Object error, {required String fallback}) {
+    final msg = error.toString().toLowerCase();
+    if (msg.contains('429') ||
+        msg.contains('too many requests') ||
+        msg.contains('rate limit')) {
+      return 'AniList rate limit reached. Wait a few seconds and tap Retry.';
+    }
+    return fallback;
+  }
 
   // Subscribed chronological episode feed + infinite scroll
   List<AiringEpisodeItem> _subscribedEpisodes = [];
@@ -66,8 +81,10 @@ class AnimeProvider with ChangeNotifier {
     this._aniListService, {
     AniSearchService? aniSearchService,
     LiveActionService? liveActionService,
+    StorageService? storage,
   })  : _aniSearchService = aniSearchService ?? AniSearchService(),
-        _liveActionService = liveActionService ?? LiveActionService();
+        _liveActionService = liveActionService ?? LiveActionService(),
+        _storage = storage;
 
   List<Anime> get trending => _trending;
   List<Anime> get popularSeason => _popularSeason;
@@ -261,28 +278,49 @@ class AnimeProvider with ChangeNotifier {
     }
   }
 
-  Future<void> fetchHomeData() async {
+  Future<void> fetchHomeData({bool forceRefresh = false}) {
+    if (!forceRefresh && _homeFetchInFlight != null) {
+      return _homeFetchInFlight!;
+    }
+    final future = _runFetchHomeData(forceRefresh: forceRefresh);
+    _homeFetchInFlight = future;
+    future.whenComplete(() {
+      if (identical(_homeFetchInFlight, future)) {
+        _homeFetchInFlight = null;
+      }
+    });
+    return future;
+  }
+
+  Future<void> _runFetchHomeData({bool forceRefresh = false}) async {
     _isHomeLoading = true;
     _homeError = null;
     notifyListeners();
 
     try {
-      // Fetch all 5 feeds in parallel for fast startup
-      final trendingFuture = _aniListService.getTrending(perPage: 20, includeNsfw: _includeNsfw);
-      final popularFuture = _aniListService.getPopularThisSeason(perPage: 20, includeNsfw: _includeNsfw);
-      final topRatedFuture = _aniListService.getTopRated(perPage: 20, includeNsfw: _includeNsfw);
-      final recentFuture = _aniListService.getRecentlyReleasedEpisodes(
-        perPage: 30,
-        fetchMultiplePages: true,
+      final feeds = await _aniListService.getHomeFeeds(
+        perPage: 20,
         includeNsfw: _includeNsfw,
+        forceRefresh: forceRefresh,
       );
-      final upcomingFuture = _aniListService.getUpcoming(perPage: 20, includeNsfw: _includeNsfw);
 
-      _trending = await trendingFuture;
-      _popularSeason = await popularFuture;
-      _topRated = await topRatedFuture;
-      _recentEpisodes = await recentFuture;
-      _upcoming = await upcomingFuture;
+      _trending = feeds.trending;
+      _popularSeason = feeds.popularSeason;
+      _topRated = feeds.topRated;
+      _recentEpisodes = feeds.recentEpisodes;
+      _upcoming = feeds.upcoming;
+
+      if (_moviesCategory == 'recent' &&
+          _moviesSearchQuery.isEmpty &&
+          feeds.recentMovies.isNotEmpty) {
+        _movies = feeds.recentMovies;
+        _moviesPage = 1;
+        _hasMoreMovies = feeds.recentMovies.length >= 25;
+        _moviesError = null;
+        if (!_includeNsfw) {
+          await _storage?.saveCachedDefaultMovies(feeds.recentMovies);
+        }
+      }
 
       _homePages['latest'] = 2;
       _homePages['trending'] = 1;
@@ -293,7 +331,11 @@ class AnimeProvider with ChangeNotifier {
         _homeHasMore[k] = true;
       }
     } catch (e) {
-      _homeError = 'Failed to load anime feed. Check internet connection.';
+      debugPrint('[AnimeProvider] fetchHomeData error: $e');
+      _homeError = formatLoadError(
+        e,
+        fallback: 'Failed to load anime feed. Check internet connection.',
+      );
     } finally {
       _isHomeLoading = false;
       notifyListeners();
@@ -448,13 +490,39 @@ class AnimeProvider with ChangeNotifier {
   }
 
   /// Fetch Anime Movies with pagination and category support
-  Future<void> fetchMovies({bool refresh = false}) async {
-    if (_movies.isNotEmpty && !refresh) return;
+  Future<void> fetchMovies({bool refresh = false}) {
+    if (_movies.isNotEmpty && !refresh) return Future.value();
+    final key = '${_moviesCategory}_${_moviesSearchQuery}_$_includeNsfw';
+    if (!refresh && _moviesFetchInFlight != null && _moviesFetchInFlightKey == key) {
+      return _moviesFetchInFlight!;
+    }
+    _moviesFetchInFlightKey = key;
+    final future = _runFetchMovies(forceRefresh: refresh);
+    _moviesFetchInFlight = future;
+    future.whenComplete(() {
+      if (identical(_moviesFetchInFlight, future)) {
+        _moviesFetchInFlight = null;
+      }
+    });
+    return future;
+  }
 
+  Future<void> _runFetchMovies({bool forceRefresh = false}) async {
     _moviesPage = 1;
     _hasMoreMovies = true;
     _isMoviesLoading = true;
     _moviesError = null;
+    if (_movies.isEmpty &&
+        _moviesCategory == 'recent' &&
+        _moviesSearchQuery.isEmpty &&
+        !_includeNsfw &&
+        _storage != null) {
+      final cached = _storage.loadCachedDefaultMovies();
+      if (cached.isNotEmpty) {
+        _movies = cached;
+        _hasMoreMovies = false;
+      }
+    }
     notifyListeners();
 
     try {
@@ -464,11 +532,33 @@ class AnimeProvider with ChangeNotifier {
         category: _moviesCategory,
         search: _moviesSearchQuery.isNotEmpty ? _moviesSearchQuery : null,
         includeNsfw: _includeNsfw,
+        forceRefresh: forceRefresh,
       );
       _movies = fetched;
       _hasMoreMovies = fetched.length >= 25;
+      if (_moviesCategory == 'recent' &&
+          _moviesSearchQuery.isEmpty &&
+          !_includeNsfw &&
+          fetched.isNotEmpty) {
+        await _storage?.saveCachedDefaultMovies(fetched);
+      }
     } catch (e) {
-      _moviesError = 'Failed to load movies. Check internet connection.';
+      debugPrint('[AnimeProvider] fetchMovies error: $e');
+      if (_movies.isEmpty &&
+          _moviesCategory == 'recent' &&
+          _moviesSearchQuery.isEmpty &&
+          !_includeNsfw &&
+          _storage != null) {
+        final cached = _storage.loadCachedDefaultMovies();
+        if (cached.isNotEmpty) {
+          _movies = cached;
+          _hasMoreMovies = false;
+        }
+      }
+      _moviesError = formatLoadError(
+        e,
+        fallback: 'Failed to load movies. Check internet connection.',
+      );
     } finally {
       _isMoviesLoading = false;
       notifyListeners();
@@ -529,7 +619,11 @@ class AnimeProvider with ChangeNotifier {
       _movies = fetched;
       _hasMoreMovies = fetched.length >= 25;
     } catch (e) {
-      _moviesError = 'Error searching movies.';
+      debugPrint('[AnimeProvider] searchMovies error: $e');
+      _moviesError = formatLoadError(
+        e,
+        fallback: 'Error searching movies.',
+      );
     } finally {
       _isMoviesLoading = false;
       notifyListeners();

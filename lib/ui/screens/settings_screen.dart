@@ -2,19 +2,28 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/constants/app_colors.dart';
 import '../../core/services/appwrite_sync_service.dart';
+import '../../core/services/download_service.dart';
 import '../../core/services/google_oauth_helper.dart';
 import '../../core/services/google_sync_service.dart';
+import '../../core/services/storage_service.dart';
+import '../../core/services/torrent_rss_service.dart';
+import '../../core/services/update_check_service.dart';
 import '../../providers/anime_provider.dart';
+import '../../providers/download_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/bookmark_provider.dart';
 import '../../providers/history_provider.dart';
 import '../widgets/ai_filter_dropdown.dart';
+import '../widgets/magnet_handoff_dialog.dart';
 import '../widgets/rating_source_selector.dart';
 
 class SettingsScreen extends StatelessWidget {
-  const SettingsScreen({super.key});
+  final TorrentRssService? torrentRssService;
+
+  const SettingsScreen({super.key, this.torrentRssService});
 
   @override
   Widget build(BuildContext context) {
@@ -501,6 +510,21 @@ class SettingsScreen extends StatelessWidget {
           ),
           const SizedBox(height: 16),
 
+          // Section: Downloads, Torrents & Magnet Hand-Off
+          _buildSectionHeader('Downloads, Torrents & Magnet Hand-Off', isDark),
+          Card(
+            child: Column(
+              children: [
+                const _OfflineDownloadFolderTile(),
+                const Divider(height: 1),
+                _CustomTorrentRssCard(
+                  rssService: torrentRssService,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
           // Section: Appwrite Cloud & Google Account Sync
           _buildSectionHeader('Appwrite Cloud & Google Account Sync', isDark),
           Card(
@@ -824,10 +848,19 @@ class SettingsScreen extends StatelessWidget {
 
           // About Section
           Card(
-            child: ListTile(
-              leading: const Icon(Icons.info_outline, color: AppColors.lemonGreen),
-              title: const Text('AniTube v1.0.0'),
-              subtitle: const Text('100% Free • Zero Server Cost • Open Source'),
+            child: FutureBuilder<String>(
+              future: (UpdateCheckService.debugOverride ?? UpdateCheckService())
+                  .getInstalledVersion(),
+              builder: (context, snapshot) {
+                final v = snapshot.data;
+                final titleText =
+                    (v != null && v.isNotEmpty) ? 'AniTube v$v' : 'AniTube';
+                return ListTile(
+                  leading: const Icon(Icons.info_outline, color: AppColors.lemonGreen),
+                  title: Text(titleText),
+                  subtitle: const Text('100% Free • Zero Server Cost • Open Source'),
+                );
+              },
             ),
           ),
         ],
@@ -1530,6 +1563,493 @@ class SettingsScreen extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _OfflineDownloadFolderTile extends StatefulWidget {
+  const _OfflineDownloadFolderTile();
+
+  @override
+  State<_OfflineDownloadFolderTile> createState() =>
+      _OfflineDownloadFolderTileState();
+}
+
+class _OfflineDownloadFolderTileState
+    extends State<_OfflineDownloadFolderTile> {
+  String _folderDisplay = 'Downloads/AniTube';
+  String? _customPath;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFolder();
+  }
+
+  Future<void> _loadFolder() async {
+    try {
+      DownloadProvider? dlProv;
+      try {
+        dlProv = Provider.of<DownloadProvider>(context, listen: false);
+      } catch (_) {
+        dlProv = null;
+      }
+      if (dlProv != null) {
+        final display = await dlProv.getEffectiveDownloadFolderDisplay();
+        if (!mounted) return;
+        setState(() {
+          _customPath = dlProv!.customEpubDownloadDir;
+          _folderDisplay = display;
+        });
+        return;
+      }
+      if (Platform.isAndroid) {
+        if (mounted) {
+          setState(() => _folderDisplay = 'Downloads/AniTube (Public Downloads)');
+        }
+        return;
+      }
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final custom = storage.loadCustomEpubDownloadDir();
+      final dir = await DownloadService().getEpubDownloadsDirectory(
+        customDir: custom,
+      );
+      if (!mounted) return;
+      setState(() {
+        _customPath = custom;
+        _folderDisplay = dir.path;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _editFolderDialog() async {
+    if (Platform.isAndroid) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Android saves offline EPUBs to public Downloads/AniTube automatically via Scoped Storage.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    final ctrl = TextEditingController(text: _customPath ?? _folderDisplay);
+    final result = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Offline Download Folder'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Choose where AniTube saves offline EPUB volumes. Default is your system Downloads\\AniTube folder.',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: ctrl,
+              decoration: const InputDecoration(
+                labelText: 'Download Folder Path',
+                border: OutlineInputBorder(),
+              ),
+              style: const TextStyle(fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, '__reset__'),
+            child: const Text('Reset to Default'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.lemonGreen,
+              foregroundColor: Colors.black,
+            ),
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Save', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+
+    if (result == null || !mounted) return;
+    final nextCustom = result == '__reset__' || result.isEmpty ? null : result;
+    try {
+      DownloadProvider? dlProv;
+      try {
+        dlProv = Provider.of<DownloadProvider>(context, listen: false);
+      } catch (_) {
+        dlProv = null;
+      }
+      if (dlProv != null) {
+        await dlProv.setCustomEpubDownloadDir(nextCustom);
+      } else {
+        final prefs = await SharedPreferences.getInstance();
+        await StorageService(prefs).saveCustomEpubDownloadDir(nextCustom);
+      }
+      await _loadFolder();
+    } catch (_) {}
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      leading: const Icon(Icons.folder_outlined, color: AppColors.lemonGreen),
+      title: const Text('Offline Download Folder'),
+      subtitle: Text(
+        _folderDisplay,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+      ),
+      trailing: Platform.isAndroid
+          ? const Chip(
+              label: Text('Public Downloads', style: TextStyle(fontSize: 11)),
+              visualDensity: VisualDensity.compact,
+            )
+          : OutlinedButton(
+              key: const ValueKey('change_download_folder_button'),
+              onPressed: _editFolderDialog,
+              child: const Text('Change'),
+            ),
+      onTap: _editFolderDialog,
+    );
+  }
+}
+
+class _CustomTorrentRssCard extends StatefulWidget {
+  final TorrentRssService? rssService;
+
+  const _CustomTorrentRssCard({this.rssService});
+
+  @override
+  State<_CustomTorrentRssCard> createState() => _CustomTorrentRssCardState();
+}
+
+class _CustomTorrentRssCardState extends State<_CustomTorrentRssCard> {
+  late final TorrentRssService _service;
+  List<CustomTorrentRssFeed> _feeds = const [];
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _service = widget.rssService ?? TorrentRssService();
+    _loadFeeds();
+  }
+
+  Future<void> _loadFeeds() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = TorrentRssService.loadSavedFeeds(prefs);
+      if (!mounted) return;
+      setState(() {
+        _feeds = list;
+        _loaded = true;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loaded = true);
+    }
+  }
+
+  Future<void> _showAddFeedDialog() async {
+    final nameCtrl = TextEditingController();
+    final urlCtrl = TextEditingController();
+    final added = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Add Custom RSS 2.0 Feed'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Enter an RSS 2.0 feed URL you own or subscribe to. Magnet / .torrent links open in your external torrent app after confirmation.',
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: nameCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Feed Label (optional)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: urlCtrl,
+              decoration: const InputDecoration(
+                labelText: 'RSS 2.0 Feed URL (https://...)',
+                hintText: 'https://example.org/rss.xml',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.lemonGreen,
+              foregroundColor: Colors.black,
+            ),
+            onPressed: () async {
+              try {
+                final prefs = await SharedPreferences.getInstance();
+                final next = await TorrentRssService.addFeed(
+                  prefs,
+                  url: urlCtrl.text,
+                  name: nameCtrl.text,
+                );
+                if (mounted) setState(() => _feeds = next);
+                if (ctx.mounted) Navigator.pop(ctx, true);
+              } on FormatException catch (e) {
+                if (ctx.mounted) {
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    SnackBar(content: Text(e.message)),
+                  );
+                }
+              }
+            },
+            child: const Text('Save Feed', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+    if (added == true && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Custom RSS feed added.')),
+      );
+    }
+  }
+
+  Future<void> _removeFeed(CustomTorrentRssFeed feed) async {
+    final prefs = await SharedPreferences.getInstance();
+    final next = await TorrentRssService.removeFeed(prefs, feed.url);
+    if (mounted) setState(() => _feeds = next);
+  }
+
+  Future<void> _browseFeed(CustomTorrentRssFeed feed) async {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(
+        child: CircularProgressIndicator(color: AppColors.lemonGreen),
+      ),
+    );
+    List<TorrentRssItem> items = const [];
+    String? err;
+    try {
+      items = await _service.fetchFeed(feed.url, feedName: feed.name);
+    } catch (e) {
+      err = e.toString();
+    }
+    if (!mounted) return;
+    Navigator.of(context, rootNavigator: true).pop();
+
+    if (err != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load feed: $err')),
+      );
+      return;
+    }
+
+    await showDialog(
+      context: context,
+      builder: (ctx) {
+        String filter = '';
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final visible = filter.trim().isEmpty
+                ? items
+                : items
+                    .where((it) =>
+                        it.title.toLowerCase().contains(filter.trim().toLowerCase()))
+                    .toList();
+            return AlertDialog(
+              title: Text(feed.name.isNotEmpty ? feed.name : feed.url),
+              content: SizedBox(
+                width: 460,
+                height: 380,
+                child: Column(
+                  children: [
+                    TextField(
+                      decoration: const InputDecoration(
+                        hintText: 'Filter RSS items...',
+                        prefixIcon: Icon(Icons.search, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (v) => setModalState(() => filter = v),
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: visible.isEmpty
+                          ? const Center(child: Text('No items in feed.'))
+                          : ListView.separated(
+                              itemCount: visible.length,
+                              separatorBuilder: (_, _) => const Divider(height: 1),
+                              itemBuilder: (_, idx) {
+                                final item = visible[idx];
+                                final meta = [
+                                  if (item.sizeLabel != null &&
+                                      item.sizeLabel!.isNotEmpty)
+                                    item.sizeLabel!,
+                                  if (item.seeders != null)
+                                    '${item.seeders} seeders',
+                                ].join(' • ');
+                                return ListTile(
+                                  dense: true,
+                                  title: Text(
+                                    item.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: meta.isNotEmpty ? Text(meta) : null,
+                                  trailing: const Icon(
+                                    Icons.open_in_new_rounded,
+                                    size: 18,
+                                    color: AppColors.lemonGreen,
+                                  ),
+                                  onTap: () {
+                                    confirmAndLaunchTorrentHandoff(
+                                      ctx,
+                                      title: item.title,
+                                      uri: item.launchUri,
+                                      sizeLabel: item.sizeLabel,
+                                      seeders: item.seeders,
+                                    );
+                                  },
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Close'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.only(top: 2),
+                    child: Icon(Icons.rss_feed_rounded, color: AppColors.lemonGreen),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Torrents & Magnet Links (Optional)',
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Download via a free external torrent app or browse your own RSS 2.0 feeds',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: Theme.of(context).textTheme.bodySmall?.color,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Padding(
+                padding: const EdgeInsets.only(left: 40),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      key: const ValueKey('torrent_how_it_works_button'),
+                      onPressed: () => showTorrentHowItWorksDialog(context),
+                      icon: const Icon(Icons.help_outline_rounded, size: 16),
+                      label: const Text('How It Works'),
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('add_custom_rss_feed_button'),
+                      onPressed: _showAddFeedDialog,
+                      icon: const Icon(Icons.add, size: 16),
+                      label: const Text('Add Feed'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (_loaded && _feeds.isNotEmpty) ...[
+          const Divider(height: 1),
+          ..._feeds.map((feed) => ListTile(
+                dense: true,
+                leading: const Icon(Icons.link_rounded, size: 18),
+                title: Text(
+                  feed.name.isNotEmpty ? feed.name : feed.url,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  feed.url,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextButton(
+                      onPressed: () => _browseFeed(feed),
+                      child: const Text('Browse'),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline,
+                          size: 18, color: Colors.redAccent),
+                      tooltip: 'Remove RSS feed',
+                      onPressed: () => _removeFeed(feed),
+                    ),
+                  ],
+                ),
+              )),
+        ],
+      ],
     );
   }
 }

@@ -100,6 +100,43 @@ class MangaKatanaService {
     );
   }
 
+  Future<({http.Response response, Uri finalUri})> _getWithRedirects(
+    Uri uri, {
+    required Map<String, String> headers,
+    Duration timeout = const Duration(seconds: 12),
+    int maxHops = 5,
+  }) async {
+    var currentUri = uri;
+    for (int hop = 0; hop <= maxHops; hop++) {
+      final req = http.Request('GET', currentUri)
+        ..headers.addAll(headers)
+        ..followRedirects = false;
+      final streamed = await _client.send(req).timeout(timeout);
+      final res = await http.Response.fromStream(streamed);
+      final effectiveUri = res.request?.url ?? currentUri;
+      final isRedirect = res.statusCode == 301 ||
+          res.statusCode == 302 ||
+          res.statusCode == 303 ||
+          res.statusCode == 307 ||
+          res.statusCode == 308;
+      if (!isRedirect || hop == maxHops) {
+        return (response: res, finalUri: effectiveUri);
+      }
+      String? location;
+      for (final entry in res.headers.entries) {
+        if (entry.key.toLowerCase() == 'location') {
+          location = entry.value.trim();
+          break;
+        }
+      }
+      if (location == null || location.isEmpty) {
+        return (response: res, finalUri: effectiveUri);
+      }
+      currentUri = effectiveUri.resolve(location);
+    }
+    throw StateError('Unreachable redirect state');
+  }
+
   Future<List<MangaSummary>> _fetchListPage(
     String url, {
     String? authorFilter,
@@ -110,9 +147,11 @@ class MangaKatanaService {
     lastError = null;
     lastErrorIsConnection = false;
     try {
-      final res = await _client
-          .get(Uri.parse(url), headers: standardHeaders)
-          .timeout(const Duration(seconds: 12));
+      final fetched = await _getWithRedirects(
+        Uri.parse(url),
+        headers: standardHeaders,
+      );
+      final res = fetched.response;
       if (res.statusCode != 200) {
         lastError = 'MangaKatana returned HTTP ${res.statusCode}. Please try again.';
         debugPrint('[MangaKatana] HTTP ${res.statusCode} for $url');
@@ -124,7 +163,7 @@ class MangaKatanaService {
         aliasQueries: aliasQueries,
         allowAuthorlessFromHeading: allowAuthorlessFromHeading,
         isVerifiedAuthorUrl: isVerifiedAuthorUrl,
-        responseUri: res.request?.url,
+        responseUri: fetched.finalUri,
       );
     } catch (e) {
       debugPrint('[MangaKatana] Request error for $url: $e');
@@ -154,13 +193,16 @@ class MangaKatanaService {
   static bool _isDirectoryPath(Uri? uri) {
     if (uri == null) return false;
     final p = uri.path.toLowerCase();
-    return p == '/' ||
+    return p.isEmpty ||
+        p == '/' ||
         p == '/latest' ||
         p == '/latest/' ||
         p == '/manga' ||
         p == '/manga/' ||
         p == '/new-manga' ||
-        p == '/hot-manga';
+        p == '/new-manga/' ||
+        p == '/hot-manga' ||
+        p == '/hot-manga/';
   }
 
   static bool _looksLikeDirectoryLabel(String text) {
@@ -241,6 +283,11 @@ class MangaKatanaService {
           (responseUri?.queryParameters['search'] ?? '').isEmpty) {
         return const [];
       }
+      if (isVerifiedAuthorUrl &&
+          responseUri != null &&
+          !responseUri.path.toLowerCase().contains('/author/')) {
+        return const [];
+      }
       final canonicalUrl = doc.querySelector('link[rel="canonical"]')?.attributes['href'] ??
           doc.querySelector('meta[property="og:url"]')?.attributes['content'] ??
           '';
@@ -250,7 +297,11 @@ class MangaKatanaService {
             (canUri?.queryParameters['search'] ?? '').isEmpty) {
           return const [];
         }
-        if ((canUri?.path.toLowerCase() ?? '').contains('/author/')) {
+        final canPath = canUri?.path.toLowerCase() ?? '';
+        if (isVerifiedAuthorUrl && !canPath.contains('/author/')) {
+          return const [];
+        }
+        if (canPath.contains('/author/')) {
           verifiedAuthorEndpoint = true;
         }
       }
@@ -272,15 +323,33 @@ class MangaKatanaService {
         return const [];
       }
       if (allowAuthorlessFromHeading && authorAliases.isNotEmpty) {
-        dedicatedAuthorHeadingMatch = dedicatedHeadings.any(
-          (h) =>
-              !_looksLikeDirectoryLabel(h) &&
-              MangaDeduplicator.authorMatchesAnyAlias(authorAliases, [h]),
-        );
+        dedicatedAuthorHeadingMatch = dedicatedHeadings.any((h) {
+          if (_looksLikeDirectoryLabel(h)) return false;
+          final stripped = h
+              .replaceFirst(
+                RegExp(
+                  r'^(?:author|writer|artist|mangaka|works\s+by|manga\s+by|by)\s*[:\-]?\s*',
+                  caseSensitive: false,
+                ),
+                '',
+              )
+              .trim();
+          return MangaDeduplicator.authorMatchesAnyAlias(
+            authorAliases,
+            [if (stripped.isNotEmpty) stripped, h],
+          );
+        });
       }
     }
 
-    final items = doc.querySelectorAll('#book_list .item, .item[data-id]');
+    // Scope strictly to direct `.item` children inside `#book_list` so
+    // `#hot_book`, `#hot_update`, and sidebar containers can never leak in.
+    final bookList = doc.querySelector('#book_list');
+    final items = bookList == null
+        ? const <html_dom.Element>[]
+        : bookList.children
+            .where((el) => el.classes.contains('item'))
+            .toList();
     final results = <MangaSummary>[];
     final seenUrls = <String>{};
 
@@ -304,8 +373,7 @@ class MangaKatanaService {
 
       if (authorAliases.isNotEmpty) {
         if (authors.isNotEmpty) {
-          if (!verifiedAuthorEndpoint &&
-              !MangaDeduplicator.authorMatchesAnyAlias(authorAliases, authors)) {
+          if (!MangaDeduplicator.authorMatchesAnyAlias(authorAliases, authors)) {
             continue;
           }
         } else if (!dedicatedAuthorHeadingMatch && !verifiedAuthorEndpoint) {
