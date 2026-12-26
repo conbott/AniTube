@@ -8,6 +8,7 @@ import '../models/anime.dart';
 import '../models/manga.dart';
 import '../utils/manga_deduplicator.dart';
 import '../utils/search_relevance.dart';
+import '../utils/text_encoding_helper.dart';
 import 'doh_http_client.dart';
 
 class AniListHomeFeeds {
@@ -359,10 +360,10 @@ class AniListService {
 
           if (response.statusCode != 200) {
             throw Exception(
-                'AniList GraphQL error: ${response.statusCode} - ${response.body}');
+                'AniList GraphQL error: ${response.statusCode} - ${decodeHttpBody(response)}');
           }
 
-          final data = jsonDecode(response.body) as Map<String, dynamic>;
+          final data = jsonDecode(decodeHttpBody(response)) as Map<String, dynamic>;
           if (data.containsKey('errors')) {
             final errors = data['errors'] as List<dynamic>;
             throw Exception('AniList error: ${errors.first['message']}');
@@ -1036,7 +1037,7 @@ class AniListService {
     if (res.statusCode != 200) {
       throw Exception('Jikan v4 HTTP ${res.statusCode}');
     }
-    final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+    final decoded = jsonDecode(decodeHttpBody(res)) as Map<String, dynamic>;
     final rawList = (decoded['data'] as List<dynamic>?) ?? const [];
     final out = rawList
         .whereType<Map<String, dynamic>>()

@@ -15,6 +15,8 @@ class UserProfile {
   final String aiFilter; // 'all', 'no_ai', 'ai_only'
   final bool useDnsOverHttps;
   final bool showNsfw;
+  final bool notifyAnimeEpisodes;
+  final bool notifyMangaChapters;
   final String? googleEmail;
   final String? googleName;
   final String? googleRefreshToken;
@@ -46,6 +48,8 @@ class UserProfile {
     this.aiFilter = 'all',
     this.useDnsOverHttps = false,
     this.showNsfw = false,
+    this.notifyAnimeEpisodes = true,
+    this.notifyMangaChapters = true,
     this.googleEmail,
     this.googleName,
     this.googleRefreshToken,
@@ -89,6 +93,8 @@ class UserProfile {
     String? aiFilter,
     bool? useDnsOverHttps,
     bool? showNsfw,
+    bool? notifyAnimeEpisodes,
+    bool? notifyMangaChapters,
     String? googleEmail,
     String? googleName,
     String? googleRefreshToken,
@@ -127,6 +133,8 @@ class UserProfile {
       aiFilter: aiFilter ?? this.aiFilter,
       useDnsOverHttps: useDnsOverHttps ?? this.useDnsOverHttps,
       showNsfw: showNsfw ?? this.showNsfw,
+      notifyAnimeEpisodes: notifyAnimeEpisodes ?? this.notifyAnimeEpisodes,
+      notifyMangaChapters: notifyMangaChapters ?? this.notifyMangaChapters,
       googleEmail: clearGoogleAccount ? null : (googleEmail ?? this.googleEmail),
       googleName: clearGoogleAccount ? null : (googleName ?? this.googleName),
       googleRefreshToken:
@@ -166,6 +174,8 @@ class UserProfile {
       'aiFilter': aiFilter,
       'useDnsOverHttps': useDnsOverHttps,
       'showNsfw': showNsfw,
+      'notifyAnimeEpisodes': notifyAnimeEpisodes,
+      'notifyMangaChapters': notifyMangaChapters,
       'googleEmail': googleEmail,
       'googleName': googleName,
       'googleRefreshToken': googleRefreshToken,
@@ -202,6 +212,8 @@ class UserProfile {
       aiFilter: json['aiFilter'] as String? ?? 'all',
       useDnsOverHttps: json['useDnsOverHttps'] as bool? ?? false,
       showNsfw: json['showNsfw'] as bool? ?? false,
+      notifyAnimeEpisodes: json['notifyAnimeEpisodes'] as bool? ?? true,
+      notifyMangaChapters: json['notifyMangaChapters'] as bool? ?? true,
       googleEmail: json['googleEmail'] as String?,
       googleName: json['googleName'] as String?,
       googleRefreshToken: json['googleRefreshToken'] as String?,

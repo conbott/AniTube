@@ -264,3 +264,105 @@ class MangaDetail {
     this.authorUrls = const {},
   });
 }
+
+/// Per-followed-manga chapter update tracking state persisted in `StorageService`.
+class MangaUpdateState {
+  final String key; // `source:id`
+  final String latestChapter;
+  final double latestChapterNumber;
+  final String? latestChapterDate;
+  final double lastReadChapter;
+  final double lastNotifiedChapter;
+  final String? lastCheckedAt;
+
+  const MangaUpdateState({
+    required this.key,
+    this.latestChapter = '',
+    this.latestChapterNumber = 0.0,
+    this.latestChapterDate,
+    this.lastReadChapter = 0.0,
+    this.lastNotifiedChapter = 0.0,
+    this.lastCheckedAt,
+  });
+
+  bool get hasNewChapter =>
+      latestChapterNumber > 0 && latestChapterNumber > lastReadChapter;
+
+  int get unreadCountEstimate {
+    if (!hasNewChapter) return 0;
+    final diff = latestChapterNumber - lastReadChapter;
+    return diff.ceil().clamp(1, 999);
+  }
+
+  static String formatChapterNumber(double num) {
+    if (num <= 0) return '';
+    return num == num.roundToDouble() ? num.toInt().toString() : num.toString();
+  }
+
+  static double parseChapterNumber(String? raw) {
+    if (raw == null) return 0.0;
+    final text = raw.trim();
+    if (text.isEmpty) return 0.0;
+    // Prefer explicit chapter markers (`Ch. 151`, `Chapter 151.5`, `#151`).
+    final explicit = RegExp(
+      r'(?:ch(?:apter)?\.?|#)\s*(\d+(?:\.\d+)?)',
+      caseSensitive: false,
+    ).firstMatch(text);
+    if (explicit != null) {
+      return double.tryParse(explicit.group(1)!) ?? 0.0;
+    }
+    // Avoid picking volume number when text is purely "Vol. 3" without chapter.
+    if (RegExp(r'\bvol(?:ume)?\.?\s*\d+', caseSensitive: false).hasMatch(text) &&
+        !RegExp(r'\bch(?:apter)?\.?', caseSensitive: false).hasMatch(text)) {
+      return 0.0;
+    }
+    final fallback = RegExp(r'(\d+(?:\.\d+)?)').firstMatch(text);
+    return fallback != null ? (double.tryParse(fallback.group(1)!) ?? 0.0) : 0.0;
+  }
+
+  MangaUpdateState copyWith({
+    String? key,
+    String? latestChapter,
+    double? latestChapterNumber,
+    String? latestChapterDate,
+    double? lastReadChapter,
+    double? lastNotifiedChapter,
+    String? lastCheckedAt,
+  }) {
+    return MangaUpdateState(
+      key: key ?? this.key,
+      latestChapter: latestChapter ?? this.latestChapter,
+      latestChapterNumber: latestChapterNumber ?? this.latestChapterNumber,
+      latestChapterDate: latestChapterDate ?? this.latestChapterDate,
+      lastReadChapter: lastReadChapter ?? this.lastReadChapter,
+      lastNotifiedChapter: lastNotifiedChapter ?? this.lastNotifiedChapter,
+      lastCheckedAt: lastCheckedAt ?? this.lastCheckedAt,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'key': key,
+      'latestChapter': latestChapter,
+      'latestChapterNumber': latestChapterNumber,
+      if (latestChapterDate != null) 'latestChapterDate': latestChapterDate,
+      'lastReadChapter': lastReadChapter,
+      'lastNotifiedChapter': lastNotifiedChapter,
+      if (lastCheckedAt != null) 'lastCheckedAt': lastCheckedAt,
+    };
+  }
+
+  factory MangaUpdateState.fromJson(Map<String, dynamic> json) {
+    return MangaUpdateState(
+      key: json['key'] as String? ?? '',
+      latestChapter: json['latestChapter'] as String? ?? '',
+      latestChapterNumber:
+          (json['latestChapterNumber'] as num? ?? 0.0).toDouble(),
+      latestChapterDate: json['latestChapterDate'] as String?,
+      lastReadChapter: (json['lastReadChapter'] as num? ?? 0.0).toDouble(),
+      lastNotifiedChapter:
+          (json['lastNotifiedChapter'] as num? ?? 0.0).toDouble(),
+      lastCheckedAt: json['lastCheckedAt'] as String?,
+    );
+  }
+}

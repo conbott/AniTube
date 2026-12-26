@@ -6,6 +6,7 @@ import '../models/manga.dart';
 import '../utils/manga_deduplicator.dart';
 import '../utils/network_error_helper.dart';
 import '../utils/search_relevance.dart';
+import '../utils/text_encoding_helper.dart';
 import 'doh_http_client.dart';
 
 /// MangaKatana scraper providing trending/latest manga, search, chapters, and reader pages.
@@ -158,7 +159,7 @@ class MangaKatanaService {
         return [];
       }
       return parseListHtml(
-        res.body,
+        decodeHttpBody(res),
         authorFilter: authorFilter,
         aliasQueries: aliasQueries,
         allowAuthorlessFromHeading: allowAuthorlessFromHeading,
@@ -439,7 +440,7 @@ class MangaKatanaService {
         debugPrint('[MangaKatana] Detail HTTP ${res.statusCode} for ${summary.url}');
         return null;
       }
-      return parseDetailHtml(res.body, summary);
+      return parseDetailHtml(decodeHttpBody(res), summary);
     } catch (e) {
       debugPrint('[MangaKatana] Detail error for ${summary.url}: $e');
       final isConn = NetworkErrorHelper.isConnectionError(e);
@@ -543,7 +544,7 @@ class MangaKatanaService {
           .get(Uri.parse(mangaUrl), headers: standardHeaders)
           .timeout(const Duration(seconds: 6));
       if (res.statusCode != 200) return null;
-      final doc = html_parser.parse(res.body);
+      final doc = html_parser.parse(decodeHttpBody(res));
       final coverEl = doc.querySelector('.cover img, #single_book .cover img');
       final extracted = _extractImgUrl(coverEl);
       final cover = extracted.isNotEmpty
@@ -562,7 +563,7 @@ class MangaKatanaService {
           .get(Uri.parse(chapterUrl), headers: standardHeaders)
           .timeout(const Duration(seconds: 8));
       if (res.statusCode != 200) return [];
-      return parseChapterPagesHtml(res.body);
+      return parseChapterPagesHtml(decodeHttpBody(res));
     } catch (_) {
       return [];
     }

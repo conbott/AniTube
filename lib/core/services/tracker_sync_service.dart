@@ -6,6 +6,7 @@ import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
 import '../models/anime.dart';
 import '../models/watch_history.dart';
+import '../utils/text_encoding_helper.dart';
 import 'anilist_service.dart';
 import 'storage_service.dart';
 
@@ -207,7 +208,7 @@ class TrackerSyncService {
     if (tokenRes.statusCode != 200) {
       throw StateError('MAL token exchange failed (${tokenRes.statusCode}).');
     }
-    final tokJson = jsonDecode(tokenRes.body) as Map<String, dynamic>;
+    final tokJson = jsonDecode(decodeHttpBody(tokenRes)) as Map<String, dynamic>;
     final access = (tokJson['access_token'] ?? '').toString();
     final refresh = (tokJson['refresh_token'] ?? '').toString();
     if (access.isEmpty) return null;
@@ -231,7 +232,7 @@ class TrackerSyncService {
         body: jsonEncode({'query': '{ Viewer { id name } }'}),
       ).timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) return null;
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = jsonDecode(decodeHttpBody(res)) as Map<String, dynamic>;
       return data['data']?['Viewer']?['name']?.toString().trim();
     } catch (_) {
       return null;
@@ -245,7 +246,7 @@ class TrackerSyncService {
         headers: {'Authorization': 'Bearer $accessToken'},
       ).timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) return null;
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = jsonDecode(decodeHttpBody(res)) as Map<String, dynamic>;
       return data['name']?.toString().trim();
     } catch (_) {
       return null;
@@ -366,7 +367,7 @@ class TrackerSyncService {
     ).timeout(const Duration(seconds: 12));
 
     if (res.statusCode == 200) {
-      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      final body = jsonDecode(decodeHttpBody(res)) as Map<String, dynamic>;
       final dataList = (body['data'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>();
       final hist = storage.loadHistory();

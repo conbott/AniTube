@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io' show Platform;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/constants/app_colors.dart';
@@ -17,6 +19,7 @@ import '../../core/services/mangakatana_service.dart';
 import '../../core/services/mgeko_service.dart';
 import '../../core/services/novel_service.dart';
 import '../../core/services/nsfw_sources_service.dart';
+import '../../core/services/os_notification_service.dart';
 import '../../core/services/xcomic_service.dart';
 import '../../providers/bookmark_provider.dart';
 import '../../providers/history_provider.dart';
@@ -83,6 +86,7 @@ class _MangaScreenState extends State<MangaScreen> {
   int _loadToken = 0;
   String _novelProvider = 'all'; // 'all', 'animeanyway', 'bunkobon', 'cyrisia'
   String _category = 'latest'; // comix/md: latest, trending, follows, recent, complete; mk: latest, popular
+  String _followingSort = 'latest'; // 'latest', 'unread', 'az'
   String _typeFilter = 'all'; // 'all', 'manga', 'manhwa', 'manhua', 'novel'
   String _searchQuery = '';
   bool _searchByAuthor = false;
@@ -653,6 +657,29 @@ class _MangaScreenState extends State<MangaScreen> {
       try {
         final bm = Provider.of<BookmarkProvider>(context, listen: false);
         _resolveMissingCovers(bm);
+        final isFlutterTest =
+            !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+        if (!isFlutterTest && bm.mangaBookmarks.isNotEmpty) {
+          HistoryProvider? hp;
+          SettingsProvider? sp;
+          try {
+            hp = Provider.of<HistoryProvider>(context, listen: false);
+          } catch (_) {}
+          try {
+            sp = Provider.of<SettingsProvider>(context, listen: false);
+          } catch (_) {}
+          unawaited(
+            bm.checkFollowedMangaForUpdates(
+              mangaDexService: _md,
+              mangaKatanaService: _mk,
+              mangaBallService: _mb,
+              xcomicService: _xcomic,
+              historyProvider: hp,
+              notifications: OsNotificationService.instance,
+              notificationsEnabled: sp?.notifyMangaChapters ?? true,
+            ),
+          );
+        }
       } catch (_) {}
       return;
     }
@@ -877,9 +904,49 @@ class _MangaScreenState extends State<MangaScreen> {
     }
 
     Widget buildHeaderUtilities() {
+      final unreadManga = bookmarks.unreadMangaCount;
       return Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (bookmarks.mangaBookmarks.isNotEmpty)
+            IconButton(
+              tooltip: unreadManga > 0
+                  ? '$unreadManga followed manga updated'
+                  : 'New Manga Chapters',
+              onPressed: () => _showNewMangaChaptersSheet(context, bookmarks),
+              icon: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Icon(
+                    unreadManga > 0
+                        ? Icons.notifications_active_rounded
+                        : Icons.notifications_none_rounded,
+                    size: 21,
+                    color: unreadManga > 0 ? AppColors.lemonGreen : null,
+                  ),
+                  if (unreadManga > 0)
+                    Positioned(
+                      right: -4,
+                      top: -4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: Colors.redAccent,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          '$unreadManga',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           const Padding(
             padding: EdgeInsets.only(right: 6),
             child: RatingSourceDropdown(),
@@ -966,6 +1033,30 @@ class _MangaScreenState extends State<MangaScreen> {
     final displayedItems = rawList
         .where((m) => AiFilterHelper.matchesManga(aiFilter, m))
         .toList();
+
+    if (normSource == 'following' && displayedItems.length > 1) {
+      displayedItems.sort((a, b) {
+        final sa = bookmarks.getMangaUpdateState(a);
+        final sb = bookmarks.getMangaUpdateState(b);
+        if (_followingSort == 'az') {
+          return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        }
+        if (_followingSort == 'unread') {
+          final ua = sa?.hasNewChapter == true ? 1 : 0;
+          final ub = sb?.hasNewChapter == true ? 1 : 0;
+          if (ua != ub) return ub.compareTo(ua);
+        }
+        final da = sa?.latestChapterDate ?? a.updatedAt ?? '';
+        final db = sb?.latestChapterDate ?? b.updatedAt ?? '';
+        if (da.isNotEmpty && db.isNotEmpty && da != db) {
+          return db.compareTo(da);
+        }
+        if (da.isNotEmpty != db.isNotEmpty) {
+          return da.isNotEmpty ? -1 : 1;
+        }
+        return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+      });
+    }
 
     return Scaffold(
       body: SafeArea(
@@ -1126,6 +1217,63 @@ class _MangaScreenState extends State<MangaScreen> {
                 ],
               ),
             ),
+
+            // Following Sort Strip (Latest Updated / Unread First / A–Z)
+            if (_source == 'following' && bookmarks.mangaBookmarks.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: HorizontalFadeScrollBar(
+                        builder: (context, controller) => SingleChildScrollView(
+                          controller: controller,
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              _buildFollowingSortChip('latest', 'Latest Updated', isDark),
+                              const SizedBox(width: 8),
+                              _buildFollowingSortChip(
+                                'unread',
+                                bookmarks.unreadMangaCount > 0
+                                    ? 'Unread First (${bookmarks.unreadMangaCount})'
+                                    : 'Unread First',
+                                isDark,
+                              ),
+                              const SizedBox(width: 8),
+                              _buildFollowingSortChip('az', 'A–Z', isDark),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton.icon(
+                      onPressed: bookmarks.isCheckingMangaUpdates
+                          ? null
+                          : () => _triggerMangaUpdateCheck(bookmarks),
+                      icon: bookmarks.isCheckingMangaUpdates
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.lemonGreen,
+                              ),
+                            )
+                          : const Icon(
+                              Icons.refresh_rounded,
+                              size: 16,
+                              color: AppColors.lemonGreen,
+                            ),
+                      label: Text(
+                        bookmarks.isCheckingMangaUpdates ? 'Checking...' : 'Check Now',
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
             // Category + Type Filter Strip
             if ((_searchQuery.trim().isEmpty || _source == 'novel' || _typeFilter == 'novel') &&
@@ -1590,8 +1738,316 @@ class _MangaScreenState extends State<MangaScreen> {
     );
   }
 
+  Widget _buildFollowingSortChip(String id, String label, bool isDark) {
+    final selected = _followingSort == id;
+    return InkWell(
+      onTap: () {
+        if (_followingSort == id) return;
+        setState(() => _followingSort = id);
+      },
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 36),
+        alignment: Alignment.center,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? AppColors.lemonGreen : (isDark ? AppColors.darkCard : AppColors.lightCard),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(
+            color: selected ? AppColors.lemonGreen : (isDark ? AppColors.darkBorder : AppColors.lightBorder),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.bold,
+            color: selected ? Colors.black : (isDark ? Colors.white : Colors.black),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _triggerMangaUpdateCheck(BookmarkProvider bookmarks) async {
+    HistoryProvider? hp;
+    SettingsProvider? sp;
+    try {
+      hp = Provider.of<HistoryProvider>(context, listen: false);
+    } catch (_) {}
+    try {
+      sp = Provider.of<SettingsProvider>(context, listen: false);
+    } catch (_) {}
+    final found = await bookmarks.checkFollowedMangaForUpdates(
+      mangaDexService: _md,
+      mangaKatanaService: _mk,
+      mangaBallService: _mb,
+      xcomicService: _xcomic,
+      historyProvider: hp,
+      notifications: OsNotificationService.instance,
+      notificationsEnabled: sp?.notifyMangaChapters ?? true,
+      force: true,
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          found > 0
+              ? 'Found $found followed manga with new chapters!'
+              : 'All followed manga are up to date.',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  void _showNewMangaChaptersSheet(
+    BuildContext context,
+    BookmarkProvider bookmarks,
+  ) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Theme.of(context).brightness == Brightness.dark
+          ? AppColors.darkCard
+          : AppColors.lightCard,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) {
+        return Consumer<BookmarkProvider>(
+          builder: (ctx, bm, _) {
+            final isDark = Theme.of(ctx).brightness == Brightness.dark;
+            final updated = bm.updatedFollowedManga;
+            HistoryProvider? hp;
+            try {
+              hp = Provider.of<HistoryProvider>(ctx, listen: false);
+            } catch (_) {}
+
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(ctx).height * 0.72,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.notifications_active_rounded,
+                            color: AppColors.lemonGreen,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 8),
+                          const Expanded(
+                            child: Text(
+                              'New Manga Chapters',
+                              style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          TextButton.icon(
+                            onPressed: bm.isCheckingMangaUpdates
+                                ? null
+                                : () => _triggerMangaUpdateCheck(bm),
+                            icon: bm.isCheckingMangaUpdates
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: AppColors.lemonGreen,
+                                    ),
+                                  )
+                                : const Icon(Icons.refresh_rounded, size: 16),
+                            label: const Text('Check Now'),
+                          ),
+                          if (updated.isNotEmpty)
+                            TextButton(
+                              onPressed: () => bm.markAllMangaRead(),
+                              child: const Text(
+                                'Mark All Read',
+                                style: TextStyle(color: AppColors.lemonGreen),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    if (updated.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 24,
+                          vertical: 32,
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.check_circle_outline_rounded,
+                              size: 40,
+                              color: isDark
+                                  ? AppColors.darkTextMuted
+                                  : AppColors.lightTextMuted,
+                            ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              'All caught up on followed manga!',
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Tap "Check Now" to scan followed titles for new chapters.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: isDark
+                                    ? AppColors.darkTextSecondary
+                                    : AppColors.lightTextSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Flexible(
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          itemCount: updated.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, idx) {
+                            final m = updated[idx];
+                            final state = bm.getMangaUpdateState(m);
+                            final rh = hp?.getLastReadForSeries(
+                              m.source,
+                              m.id,
+                              fallbackTitle: m.title,
+                            );
+                            final readCh = (rh?.chapterNumber ?? 0) > (state?.lastReadChapter ?? 0)
+                                ? rh!.chapterNumber
+                                : (state?.lastReadChapter ?? 0);
+                            final readLabel = readCh > 0
+                                ? 'Currently reading: Ch. ${MangaUpdateState.formatChapterNumber(readCh)}'
+                                : 'Not started yet';
+                            return ListTile(
+                              leading: ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: SizedBox(
+                                  width: 40,
+                                  height: 56,
+                                  child: m.coverImage.isNotEmpty
+                                      ? MangaNetworkImage(
+                                          imageUrl: m.coverImage,
+                                          fit: BoxFit.cover,
+                                          cacheWidth: 160,
+                                        )
+                                      : Container(
+                                          color: AppColors.darkCard,
+                                          child: const Icon(Icons.menu_book, size: 18),
+                                        ),
+                                ),
+                              ),
+                              title: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      m.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                        fontSize: 13.5,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.lemonGreen,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: const Text(
+                                      'NEW',
+                                      style: TextStyle(
+                                        color: Colors.black,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w900,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              subtitle: Text(
+                                '${state?.latestChapter.isNotEmpty == true ? state!.latestChapter : m.latestChapter} • $readLabel',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: isDark
+                                      ? AppColors.darkTextSecondary
+                                      : AppColors.lightTextSecondary,
+                                ),
+                              ),
+                              onTap: () {
+                                Navigator.pop(sheetCtx);
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => MangaDetailScreen(
+                                      summary: m,
+                                      comixService: _comix,
+                                      mangaDexService: _md,
+                                      mangaKatanaService: _mk,
+                                      mangaBallService: _mb,
+                                      mgekoService: _mgeko,
+                                      xcomicService: _xcomic,
+                                      novelService: _novels,
+                                      nsfwService: _nsfw,
+                                    ),
+                                  ),
+                                );
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _buildMangaCard(MangaSummary item, bool isDark, BookmarkProvider bookmarks) {
     final followed = bookmarks.isMangaBookmarked(item.id, source: item.source);
+    final updateState = _source == 'following' ? bookmarks.getMangaUpdateState(item) : null;
+    final hasNewChapter = updateState?.hasNewChapter == true;
+    double readingChapter = updateState?.lastReadChapter ?? 0.0;
+    if (_source == 'following') {
+      try {
+        final rh = Provider.of<HistoryProvider>(context, listen: false).getLastReadForSeries(
+          item.source,
+          item.id,
+          fallbackTitle: item.title,
+        );
+        if (rh != null && rh.chapterNumber > readingChapter) {
+          readingChapter = rh.chapterNumber;
+        }
+      } catch (_) {}
+    }
     if (item.malId != null &&
         item.malId! > 0 &&
         MalScoreService.instance.getCachedMangaScore(item.malId) == null) {
@@ -1683,6 +2139,23 @@ class _MangaScreenState extends State<MangaScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
+                        if (hasNewChapter)
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 4),
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.redAccent,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: const Text(
+                              'NEW',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 9,
+                                fontWeight: FontWeight.w900,
+                              ),
+                            ),
+                          ),
                         if (followed)
                           Container(
                             padding: const EdgeInsets.all(4),
@@ -1741,7 +2214,9 @@ class _MangaScreenState extends State<MangaScreen> {
                       ],
                     ),
                   ),
-                  if (item.latestChapter.isNotEmpty)
+                  if (item.latestChapter.isNotEmpty ||
+                      (updateState != null && updateState.latestChapter.isNotEmpty) ||
+                      readingChapter > 0)
                     Positioned(
                       bottom: 6,
                       left: 6,
@@ -1749,18 +2224,38 @@ class _MangaScreenState extends State<MangaScreen> {
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                         decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.78),
+                          color: Colors.black.withValues(alpha: 0.82),
                           borderRadius: BorderRadius.circular(5),
                         ),
-                        child: Text(
-                          item.latestChapter,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: AppColors.lemonGreen,
-                            fontSize: 10,
-                            fontWeight: FontWeight.bold,
-                          ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if ((updateState?.latestChapter ?? item.latestChapter).isNotEmpty)
+                              Text(
+                                (updateState?.latestChapter.isNotEmpty == true)
+                                    ? updateState!.latestChapter
+                                    : item.latestChapter,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: AppColors.lemonGreen,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            if (_source == 'following' && readingChapter > 0)
+                              Text(
+                                'Reading: Ch. ${MangaUpdateState.formatChapterNumber(readingChapter)}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 9.2,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
                     ),

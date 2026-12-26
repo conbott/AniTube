@@ -5,6 +5,7 @@ import '../models/manga.dart';
 import '../utils/manga_deduplicator.dart';
 import '../utils/network_error_helper.dart';
 import '../utils/search_relevance.dart';
+import '../utils/text_encoding_helper.dart';
 import 'doh_http_client.dart';
 
 /// MangaBall.net scraper using its JSON `/api/v1` endpoints for catalog,
@@ -100,7 +101,7 @@ class MangaBallService {
         debugPrint('[MangaBall] browse HTTP ${res.statusCode} for $uri');
         return [];
       }
-      final decoded = jsonDecode(res.body);
+      final decoded = jsonDecode(decodeHttpBody(res));
       if (decoded is! Map<String, dynamic>) return [];
       final rawList = (decoded['data'] as List<dynamic>?) ?? const [];
       final parsed = parseTitleJsonList(
@@ -150,7 +151,7 @@ class MangaBallService {
         debugPrint('[MangaBall] search HTTP ${res.statusCode}');
         return [];
       }
-      final decoded = jsonDecode(res.body);
+      final decoded = jsonDecode(decodeHttpBody(res));
       if (decoded is! Map<String, dynamic>) return [];
       final rawList = (decoded['data'] as List<dynamic>?) ?? const [];
       final parsed = parseTitleJsonList(
@@ -279,7 +280,7 @@ class MangaBallService {
           .timeout(const Duration(seconds: 7));
       // GraphQL returns HTTP 404 when any aliased Media search is not found, alongside partial `data`.
       if (alRes.statusCode == 200 || alRes.statusCode == 404) {
-        final decoded = jsonDecode(alRes.body);
+        final decoded = jsonDecode(decodeHttpBody(alRes));
         final data = (decoded is Map ? decoded['data'] : null) as Map<String, dynamic>?;
         if (data != null) {
           for (int b = 0; b < batch.length; b++) {
@@ -497,7 +498,7 @@ class MangaBallService {
 
       Map<String, dynamic>? detailMap;
       if (results[0].statusCode == 200) {
-        final decoded = jsonDecode(results[0].body);
+        final decoded = jsonDecode(decodeHttpBody(results[0]));
         if (decoded is Map<String, dynamic> && decoded['data'] is Map<String, dynamic>) {
           detailMap = decoded['data'] as Map<String, dynamic>;
         }
@@ -505,7 +506,7 @@ class MangaBallService {
 
       List<dynamic> rawChapters = const [];
       if (results[1].statusCode == 200) {
-        final decoded = jsonDecode(results[1].body);
+        final decoded = jsonDecode(decodeHttpBody(results[1]));
         if (decoded is Map<String, dynamic> && decoded['data'] is List<dynamic>) {
           rawChapters = decoded['data'] as List<dynamic>;
         }
@@ -681,7 +682,7 @@ class MangaBallService {
           .get(Uri.parse(url), headers: standardHeaders)
           .timeout(const Duration(seconds: 12));
       if (res.statusCode != 200) return const [];
-      return parseChapterPagesHtml(res.body);
+      return parseChapterPagesHtml(decodeHttpBody(res));
     } catch (_) {
       return const [];
     }

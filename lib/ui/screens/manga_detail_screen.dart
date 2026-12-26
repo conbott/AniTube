@@ -353,6 +353,47 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
         _chapterErrorIsConnection = loadErrConn;
         _isLoading = false;
       });
+      if (d != null && d.chapters.isNotEmpty) {
+        try {
+          final bookmarks = Provider.of<BookmarkProvider>(context, listen: false);
+          final sum = d.summary;
+          if (bookmarks.isMangaBookmarked(sum.id, source: sum.source) ||
+              bookmarks.isMangaBookmarked(widget.summary.id, source: widget.summary.source)) {
+            final best = d.chapters.reduce((a, b) {
+              final na = a.chapterNumber > 0
+                  ? a.chapterNumber
+                  : MangaUpdateState.parseChapterNumber(a.title);
+              final nb = b.chapterNumber > 0
+                  ? b.chapterNumber
+                  : MangaUpdateState.parseChapterNumber(b.title);
+              return nb > na ? b : a;
+            });
+            final bestNum = best.chapterNumber > 0
+                ? best.chapterNumber
+                : MangaUpdateState.parseChapterNumber(best.title);
+            if (bestNum > 0) {
+              double lastRead = 0.0;
+              try {
+                final rh = Provider.of<HistoryProvider>(context, listen: false)
+                    .getLastReadForSeries(
+                  widget.summary.source,
+                  widget.summary.id,
+                  fallbackTitle: widget.summary.title,
+                );
+                if (rh != null) lastRead = rh.chapterNumber;
+              } catch (_) {}
+              bookmarks.recordMangaLatestChapter(
+                widget.summary,
+                latestChapter: 'Ch. ${MangaUpdateState.formatChapterNumber(bestNum)}',
+                chapterNumber: bestNum,
+                chapterDate: best.uploadDate,
+                lastReadChapter: lastRead,
+                notify: false,
+              );
+            }
+          }
+        } catch (_) {}
+      }
       if (d != null) {
         final sum = d.summary;
         if (_extractAuthorList(d, sum).isEmpty) {
@@ -1619,11 +1660,9 @@ class _MangaDetailScreenState extends State<MangaDetailScreen> {
     }).toList();
 
     if (_isAscending) {
-      filteredVols.sort((a, b) {
-        final an = a.volumeNumber ?? 0;
-        final bn = b.volumeNumber ?? 0;
-        return an.compareTo(bn);
-      });
+      filteredVols.sort(
+        (a, b) => UnifiedNovelService.compareVolumes(a, b, ascending: true),
+      );
     }
 
     final availableSources = <String>{'all', ...allVols.map((v) => v.sourceName)};

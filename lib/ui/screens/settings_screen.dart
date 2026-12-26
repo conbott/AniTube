@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -8,6 +9,7 @@ import '../../core/services/appwrite_sync_service.dart';
 import '../../core/services/download_service.dart';
 import '../../core/services/google_oauth_helper.dart';
 import '../../core/services/google_sync_service.dart';
+import '../../core/services/os_notification_service.dart';
 import '../../core/services/storage_service.dart';
 import '../../core/services/torrent_rss_service.dart';
 import '../../core/services/update_check_service.dart';
@@ -504,6 +506,94 @@ class SettingsScreen extends StatelessWidget {
                   title: 'AI-Generated Works Filter',
                   subtitle: 'Show All, Hide AI-generated works, or isolate AI Only across tabs',
                   control: const AiFilterDropdown(compact: false),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Section: Notifications
+          _buildSectionHeader('Notifications', isDark),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.notifications_active_outlined),
+                  title: const Text('New Anime Episode Alerts'),
+                  subtitle: const Text('Notify when followed anime release new episodes'),
+                  value: settings.notifyAnimeEpisodes,
+                  activeTrackColor: AppColors.lemonGreen,
+                  activeThumbColor: Colors.black,
+                  onChanged: (val) => settings.toggleNotifyAnimeEpisodes(val),
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.menu_book_outlined),
+                  title: const Text('New Manga Chapter Alerts'),
+                  subtitle: const Text('Notify when followed manga release new chapters'),
+                  value: settings.notifyMangaChapters,
+                  activeTrackColor: AppColors.lemonGreen,
+                  activeThumbColor: Colors.black,
+                  onChanged: (val) => settings.toggleNotifyMangaChapters(val),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.send_outlined),
+                  title: const Text('Send Test Notification'),
+                  subtitle: const Text('Verify Android notification bar / Windows Action Center'),
+                  trailing: ElevatedButton(
+                    onPressed: () async {
+                      final sent = await OsNotificationService.instance.sendTestNotification();
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            sent
+                                ? 'Test notification sent!'
+                                : 'Notifications are unavailable on this platform or permission was denied.',
+                          ),
+                        ),
+                      );
+                    },
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.lemonGreen,
+                      foregroundColor: Colors.black,
+                    ),
+                    child: const Text(
+                      'Test',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.info_outline_rounded,
+                        size: 16,
+                        color: isDark
+                            ? AppColors.darkTextSecondary
+                            : AppColors.lightTextSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          (!kIsWeb && Platform.isAndroid)
+                              ? 'Checks in the background about every hour even when AniTube is closed, plus scheduled airing alerts.'
+                              : 'Checks while AniTube is open and on launch.',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: isDark
+                                ? AppColors.darkTextSecondary
+                                : AppColors.lightTextSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),

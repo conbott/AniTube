@@ -1,15 +1,25 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../core/models/anime.dart';
 import '../core/services/anilist_service.dart';
 import '../core/services/anisearch_service.dart';
 import '../core/services/live_action_service.dart';
+import '../core/services/os_notification_service.dart';
 import '../core/services/storage_service.dart';
+import 'bookmark_provider.dart';
+import 'settings_provider.dart';
 
 class AnimeProvider with ChangeNotifier {
   final AniListService _aniListService;
   final AniSearchService _aniSearchService;
   final LiveActionService _liveActionService;
   final StorageService? _storage;
+
+  BookmarkProvider? _bookmarkProvider;
+  SettingsProvider? _settingsProvider;
+  OsNotificationService? _osNotifications;
+  Timer? _autoRefreshTimer;
+  VoidCallback? _onPeriodicRefresh;
 
   List<Anime> _trending = [];
   List<Anime> _popularSeason = [];
@@ -86,6 +96,92 @@ class AnimeProvider with ChangeNotifier {
         _liveActionService = liveActionService ?? LiveActionService(),
         _storage = storage;
 
+  /// Attaches notification dependencies so airing episode refreshes
+  /// (including startup `getHomeFeeds()`) automatically alert for subscribed series.
+  void attachNotificationHooks({
+    BookmarkProvider? bookmarks,
+    SettingsProvider? settings,
+    OsNotificationService? notifications,
+    VoidCallback? onPeriodicRefresh,
+  }) {
+    if (bookmarks != null) _bookmarkProvider = bookmarks;
+    if (settings != null) _settingsProvider = settings;
+    if (notifications != null) _osNotifications = notifications;
+    if (onPeriodicRefresh != null) _onPeriodicRefresh = onPeriodicRefresh;
+  }
+
+  /// Starts a lightweight periodic foreground refresh timer (default 30 min)
+  /// so open Windows/Android sessions pick up new anime & manga releases.
+  void startAutoRefreshTimer({
+    Duration interval = const Duration(minutes: 30),
+  }) {
+    _autoRefreshTimer?.cancel();
+    _autoRefreshTimer = Timer.periodic(interval, (_) {
+      unawaited(fetchHomeData(forceRefresh: true));
+      _onPeriodicRefresh?.call();
+    });
+  }
+
+  void stopAutoRefreshTimer() {
+    _autoRefreshTimer?.cancel();
+    _autoRefreshTimer = null;
+  }
+
+  void _dispatchAnimeEpisodeAlerts(
+    List<AiringEpisodeItem> episodes, {
+    List<Anime> extraAnimeMetadata = const [],
+  }) {
+    final notifier = _osNotifications;
+    final bookmarks = _bookmarkProvider;
+    if (notifier == null || bookmarks == null) return;
+    final enabled = _settingsProvider?.notifyAnimeEpisodes ?? true;
+    final subIds = bookmarks.bookmarks.map((a) => a.id).toSet();
+    if (!enabled) {
+      unawaited(notifier.cancelScheduledEpisodeAlerts());
+      return;
+    }
+    if (subIds.isEmpty) return;
+
+    if (episodes.isNotEmpty) {
+      unawaited(
+        notifier.notifyNewEpisodes(
+          episodes,
+          subscribedAnimeIds: subIds,
+          seenEpisodes: bookmarks.seenEpisodes,
+          enabled: enabled,
+        ),
+      );
+    }
+
+    // Refresh OS-scheduled airing alerts for subscribed anime using already-fetched metadata.
+    final byId = <int, Anime>{
+      for (final a in bookmarks.bookmarks) a.id: a,
+    };
+    for (final a in extraAnimeMetadata) {
+      if (subIds.contains(a.id) && a.nextAiringAt != null) {
+        byId[a.id] = a;
+      }
+    }
+    for (final ep in episodes) {
+      if (subIds.contains(ep.anime.id) && ep.anime.nextAiringAt != null) {
+        byId[ep.anime.id] = ep.anime;
+      }
+    }
+    unawaited(
+      notifier.scheduleUpcomingEpisodes(
+        subscribedAnime: byId.values.toList(),
+        subscribedAnimeIds: subIds,
+        enabled: enabled,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _autoRefreshTimer?.cancel();
+    super.dispose();
+  }
+
   List<Anime> get trending => _trending;
   List<Anime> get popularSeason => _popularSeason;
   List<Anime> get topRated => _topRated;
@@ -157,6 +253,7 @@ class AnimeProvider with ChangeNotifier {
       );
       _subscribedEpisodes = fetched;
       _subEpsHasMore = fetched.length >= 25;
+      _dispatchAnimeEpisodeAlerts(fetched);
     } catch (_) {
       _subEpsHasMore = false;
     } finally {
@@ -309,6 +406,14 @@ class AnimeProvider with ChangeNotifier {
       _topRated = feeds.topRated;
       _recentEpisodes = feeds.recentEpisodes;
       _upcoming = feeds.upcoming;
+      _dispatchAnimeEpisodeAlerts(
+        feeds.recentEpisodes,
+        extraAnimeMetadata: [
+          ...feeds.trending,
+          ...feeds.popularSeason,
+          ...feeds.upcoming,
+        ],
+      );
 
       if (_moviesCategory == 'recent' &&
           _moviesSearchQuery.isEmpty &&

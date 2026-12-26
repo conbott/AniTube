@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 import '../models/manga.dart';
+import '../utils/text_encoding_helper.dart';
 import 'archive_org_service.dart';
 import 'doh_http_client.dart';
 import 'download_service.dart';
@@ -13,12 +14,14 @@ class NovelChapter {
   final String url;
   final String? volKeyword;
   final String? chKeyword;
+  final String? seriesSlug;
 
   const NovelChapter({
     required this.title,
     required this.url,
     this.volKeyword,
     this.chKeyword,
+    this.seriesSlug,
   });
 }
 
@@ -179,20 +182,169 @@ class UnifiedNovelService {
   static String normTitle(String s) =>
       s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
 
-  static double? extractVolumeNumber(String text) {
-    final m = RegExp(
-      r'(?:Year\s*\d+\s*)?(?:Volume|Vol\.?|v)\s*(\d+(?:\.\d+)?)',
-      caseSensitive: false,
-    ).firstMatch(text);
-    if (m != null) return double.tryParse(m.group(1)!);
-    final trailing = RegExp(r'\by(\d+)v(\d+(?:\.\d+)?)\b', caseSensitive: false)
-        .firstMatch(text);
-    if (trailing != null) {
-      final y = int.tryParse(trailing.group(1)!) ?? 0;
-      final v = double.tryParse(trailing.group(2)!) ?? 0;
-      return y * 100 + v;
+  static String _stripNovelEditionSuffix(String s) {
+    return s
+        .replaceAll(
+          RegExp(r'\s*\((?:light\s*novel|web\s*novel|ln|wn|novel)\)\s*',
+              caseSensitive: false),
+          ' ',
+        )
+        .replaceAll(
+          RegExp(r'\s*[:\-–—]\s*(?:year|y|arc|part|season)\s*\d+\b.*$',
+              caseSensitive: false),
+          '',
+        )
+        .replaceAll(
+          RegExp(r'\s+(?:year|y)\s*\d+\s*$', caseSensitive: false),
+          '',
+        )
+        .trim();
+  }
+
+  /// Extracts an arc/year/part/season/side-story scope and local volume number
+  /// so multi-year/arc series (e.g. Classroom of the Elite Year 1/2/3) never
+  /// collide during deduplication or mis-sort.
+  static ({String scopeKey, int scopeRank, double? localNumber})
+      extractVolumeScopeAndNumber(String text) {
+    final cleaned = text.trim();
+    if (cleaned.isEmpty) {
+      return (scopeKey: 'main', scopeRank: 1, localNumber: null);
     }
-    return null;
+
+    String scopeKey = 'main';
+    int scopeRank = 1;
+    double? localNum;
+
+    // 1. Compact shorthand like `y3v5`, `y2v12.5`, `y3_v2`, `y3-v2`.
+    final compact = RegExp(
+      r'\by(\d+)[\s_-]*v(?:ol(?:ume)?)?\.?\s*(\d+(?:\.\d+)?)\b',
+      caseSensitive: false,
+    ).firstMatch(cleaned);
+    if (compact != null) {
+      final y = int.tryParse(compact.group(1)!) ?? 1;
+      scopeKey = 'y$y';
+      scopeRank = y;
+      localNum = double.tryParse(compact.group(2)!);
+      return (scopeKey: scopeKey, scopeRank: scopeRank, localNumber: localNum);
+    }
+
+    // 2. Explicit Year / Arc / Part / Season qualifiers.
+    final yearMatch = RegExp(r'\byear\s*(\d+)\b', caseSensitive: false).firstMatch(cleaned);
+    final arcMatch = RegExp(r'\barc\s*(\d+)\b', caseSensitive: false).firstMatch(cleaned);
+    final partMatch = RegExp(r'\bpart\s*(\d+)\b', caseSensitive: false).firstMatch(cleaned);
+    final seasonMatch = RegExp(r'\bseason\s*(\d+)\b', caseSensitive: false).firstMatch(cleaned);
+    final afterMatch = RegExp(r'\bafter\s*stor(?:y|ies)\b', caseSensitive: false).hasMatch(cleaned);
+    final shortMatch = RegExp(r'\bshort\s*stor(?:y|ies)\b', caseSensitive: false).hasMatch(cleaned);
+    final sideMatch = RegExp(r'\bside\s*stor(?:y|ies)\b', caseSensitive: false).hasMatch(cleaned);
+
+    if (yearMatch != null) {
+      final y = int.tryParse(yearMatch.group(1)!) ?? 1;
+      scopeKey = 'y$y';
+      scopeRank = y;
+    } else if (arcMatch != null) {
+      final n = int.tryParse(arcMatch.group(1)!) ?? 1;
+      scopeKey = 'arc$n';
+      scopeRank = n;
+    } else if (partMatch != null) {
+      final n = int.tryParse(partMatch.group(1)!) ?? 1;
+      scopeKey = 'part$n';
+      scopeRank = n;
+    } else if (seasonMatch != null) {
+      final n = int.tryParse(seasonMatch.group(1)!) ?? 1;
+      scopeKey = 's$n';
+      scopeRank = n;
+    } else if (afterMatch) {
+      scopeKey = 'afterstory';
+      scopeRank = 100;
+    } else if (shortMatch) {
+      scopeKey = 'shortstories';
+      scopeRank = 0;
+    } else if (sideMatch) {
+      scopeKey = 'sidestory';
+      scopeRank = 0;
+    }
+
+    // 3. Extract the local volume number (preferring explicit Volume/Vol./v markers).
+    final volMatch = RegExp(
+      r'\b(?:volume|vol\.?|v)\s*(\d+(?:\.\d+)?)\b',
+      caseSensitive: false,
+    ).firstMatch(cleaned);
+    if (volMatch != null) {
+      localNum = double.tryParse(volMatch.group(1)!);
+    }
+
+    return (scopeKey: scopeKey, scopeRank: scopeRank, localNumber: localNum);
+  }
+
+  /// Computes a canonical deduplication key including year/arc/part/side-story
+  /// qualifiers (e.g., `y3:vol:5`, `y2:vol:12.5`, `main:vol:5`).
+  static String canonicalVolumeKey(NovelVolume volume) {
+    final chapterVolHint = volume.chapters
+        .map((c) => c.volKeyword ?? '')
+        .firstWhere((k) => k.trim().isNotEmpty, orElse: () => '');
+    // Prefer title + chapter volKeyword (avoid random digits in opaque IDs).
+    final hint = '$chapterVolHint ${volume.title}'.trim();
+    final parsed = extractVolumeScopeAndNumber(hint);
+    final num = parsed.localNumber ?? volume.volumeNumber;
+    if (num != null) {
+      // If `volume.volumeNumber` was previously encoded as `y * 100 + v` (e.g. 305)
+      // while parsed.localNumber is null, keep it safely separated.
+      return '${parsed.scopeKey}:vol:${_formatCanonicalVol(num)}';
+    }
+    if (parsed.scopeKey != 'main') {
+      return '${parsed.scopeKey}:title:${normTitle(volume.title)}';
+    }
+    return 'title:${normTitle(volume.title)}';
+  }
+
+  /// Sorts volumes by year/arc rank, local volume number, release date, and title.
+  /// - `ascending == false` (default): newest/highest Year/Arc first
+  ///   (e.g., `Year 3 Vol. 5` > `Year 3 Vol. 2` > `Year 2 Vol. 12.5` > `Vol. 11.5`).
+  /// - `ascending == true`: lowest Year/Arc and volume first.
+  static int compareVolumes(
+    NovelVolume a,
+    NovelVolume b, {
+    bool ascending = false,
+  }) {
+    final hintA =
+        '${a.chapters.isNotEmpty ? (a.chapters.first.volKeyword ?? '') : ''} ${a.title}';
+    final hintB =
+        '${b.chapters.isNotEmpty ? (b.chapters.first.volKeyword ?? '') : ''} ${b.title}';
+    final sa = extractVolumeScopeAndNumber(hintA);
+    final sb = extractVolumeScopeAndNumber(hintB);
+
+    if (sa.scopeRank != sb.scopeRank) {
+      return ascending
+          ? sa.scopeRank.compareTo(sb.scopeRank)
+          : sb.scopeRank.compareTo(sa.scopeRank);
+    }
+
+    final na = sa.localNumber ?? a.volumeNumber ?? -1;
+    final nb = sb.localNumber ?? b.volumeNumber ?? -1;
+    if (na != nb) {
+      return ascending ? na.compareTo(nb) : nb.compareTo(na);
+    }
+
+    final ad = a.releaseDate ?? '';
+    final bd = b.releaseDate ?? '';
+    if (ad.isNotEmpty && bd.isNotEmpty && ad != bd) {
+      return ascending ? ad.compareTo(bd) : bd.compareTo(ad);
+    }
+
+    return ascending
+        ? a.title.compareTo(b.title)
+        : b.title.compareTo(a.title);
+  }
+
+  static double? extractVolumeNumber(String text) {
+    final parsed = extractVolumeScopeAndNumber(text);
+    final local = parsed.localNumber;
+    if (local == null) return null;
+    if (parsed.scopeKey.startsWith('y')) {
+      final y = int.tryParse(parsed.scopeKey.substring(1)) ?? 0;
+      if (y > 0) return y * 100 + local;
+    }
+    return local;
   }
 
   /// Browse / Search Light Novels across AnimeAnyway, Bunkobon (Official + Unofficial),
@@ -317,7 +469,7 @@ class UnifiedNovelService {
     final seenId = <int>{};
     for (final res in responses) {
       if (res.statusCode != 200) continue;
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final data = jsonDecode(decodeHttpBody(res)) as Map<String, dynamic>;
       final rawItems = (data['items'] as List<dynamic>?) ?? const [];
       for (final raw in rawItems.whereType<Map<String, dynamic>>()) {
         final rid = raw['ranobedbId'] as int? ?? 0;
@@ -398,15 +550,71 @@ class UnifiedNovelService {
     return out;
   }
 
-  Future<List<NovelVolume>> _fetchAnimeAnywayVolumes() async {
-    if (_animeAnywayVolumesCache != null && _animeAnywayVolumesCache!.isNotEmpty) {
+  /// Builds the live AnimeAnyway chapter URL from a volume entry's routing flags.
+  /// - Root-path series (`seriesUsesRootPath == true || hasNoSeries == true || series.isEmpty`):
+  ///   `https://animeanyway.com/$volKey/$chKey`
+  /// - Namespaced series:
+  ///   `https://animeanyway.com/$series/$volKey/$chKey`
+  static String buildAnimeAnywayChapterUrl({
+    required String volKey,
+    required String chKey,
+    String? seriesSlug,
+    bool seriesUsesRootPath = false,
+    bool hasNoSeries = false,
+  }) {
+    final cleanVol = volKey.trim();
+    final cleanCh = chKey.trim();
+    final cleanSeries = (seriesSlug ?? '').trim();
+    if (seriesUsesRootPath || hasNoSeries || cleanSeries.isEmpty) {
+      return 'https://animeanyway.com/$cleanVol/$cleanCh';
+    }
+    return 'https://animeanyway.com/$cleanSeries/$cleanVol/$cleanCh';
+  }
+
+  /// Returns the alternate AnimeAnyway route (`/$seriesSlug/$volKey/$chKey` <-> `/$volKey/$chKey`)
+  /// for automatic 404 fallback, or `null` if no alternate route can be formed.
+  static String? alternateAnimeAnywayUrl(NovelChapter chapter) {
+    final uri = Uri.tryParse(chapter.url.trim());
+    if (uri == null) return null;
+    final segs = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    final cleanVol = (chapter.volKeyword ?? '').trim();
+    final cleanCh = (chapter.chKeyword ?? '').trim();
+    final cleanSeries = (chapter.seriesSlug ?? '').trim();
+
+    if (segs.length == 3) {
+      // Currently /$series/$vol/$ch -> alternate /$vol/$ch
+      final vol = cleanVol.isNotEmpty ? cleanVol : segs[1];
+      final ch = cleanCh.isNotEmpty ? cleanCh : segs[2];
+      if (vol.isEmpty || ch.isEmpty) return null;
+      return 'https://animeanyway.com/$vol/$ch';
+    }
+    if (segs.length == 2 && cleanSeries.isNotEmpty) {
+      // Currently /$vol/$ch -> alternate /$series/$vol/$ch
+      final vol = cleanVol.isNotEmpty ? cleanVol : segs[0];
+      final ch = cleanCh.isNotEmpty ? cleanCh : segs[1];
+      if (vol.isEmpty || ch.isEmpty) return null;
+      return 'https://animeanyway.com/$cleanSeries/$vol/$ch';
+    }
+    return null;
+  }
+
+  /// Clears the cached AnimeAnyway `/volumes` index so the next lookup refreshes slugs.
+  void invalidateAnimeAnywayCache() {
+    _animeAnywayVolumesCache = null;
+  }
+
+  Future<List<NovelVolume>> _fetchAnimeAnywayVolumes({bool forceRefresh = false}) async {
+    if (!forceRefresh &&
+        _animeAnywayVolumesCache != null &&
+        _animeAnywayVolumesCache!.isNotEmpty) {
       return _animeAnywayVolumesCache!;
     }
     final res = await _client
         .get(Uri.parse('https://animeanyway.com/volumes'), headers: const {'User-Agent': _ua})
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) return const [];
-    final m = RegExp(r'__NEXT_DATA__[^>]*>(.*?)</script>', dotAll: true).firstMatch(res.body);
+    final body = decodeHttpBody(res);
+    final m = RegExp(r'__NEXT_DATA__[^>]*>(.*?)</script>', dotAll: true).firstMatch(body);
     if (m == null) return const [];
     final json = jsonDecode(m.group(1)!) as Map<String, dynamic>;
     final rawVols =
@@ -415,6 +623,9 @@ class UnifiedNovelService {
     final parsed = <NovelVolume>[];
     for (final rv in rawVols.whereType<Map<String, dynamic>>()) {
       final seriesTitle = (rv['seriesTitle'] as String? ?? 'Light Novel').trim();
+      final seriesSlug = (rv['series'] as String? ?? '').trim();
+      final seriesUsesRootPath = rv['seriesUsesRootPath'] == true;
+      final hasNoSeries = rv['hasNoSeries'] == true;
       final volTitle = (rv['title'] as String? ?? rv['displayTitle'] as String? ?? 'Volume').trim();
       final volKey = (rv['volkeyword'] as String? ?? '').trim();
       final releaseDate = (rv['releaseDate'] as String?)?.trim();
@@ -429,11 +640,19 @@ class UnifiedNovelService {
         final ck = (rc['chkeyword'] as String? ?? '').trim();
         final cTitle = (rc['title'] as String? ?? ck).trim();
         if (ck.isEmpty) continue;
+        final chUrl = buildAnimeAnywayChapterUrl(
+          volKey: volKey,
+          chKey: ck,
+          seriesSlug: seriesSlug,
+          seriesUsesRootPath: seriesUsesRootPath,
+          hasNoSeries: hasNoSeries,
+        );
         chapters.add(NovelChapter(
           title: cTitle,
-          url: 'https://animeanyway.com/$volKey/$ck',
+          url: chUrl,
           volKeyword: volKey,
           chKeyword: ck,
+          seriesSlug: seriesSlug.isNotEmpty ? seriesSlug : null,
         ));
       }
       final fullVolTitle = volTitle;
@@ -463,7 +682,7 @@ class UnifiedNovelService {
         .get(Uri.parse('https://cyrisia.com/api/bookshelf?page=$page'), headers: const {'User-Agent': _ua})
         .timeout(const Duration(seconds: 14));
     if (res.statusCode != 200) return const [];
-    final rawList = jsonDecode(res.body) as List<dynamic>;
+    final rawList = jsonDecode(decodeHttpBody(res)) as List<dynamic>;
     final start = ((page - 1) * 24).clamp(0, rawList.length);
     final slice = rawList.skip(start).take(36);
     final items = <MangaSummary>[];
@@ -505,7 +724,7 @@ class UnifiedNovelService {
           .get(Uri.parse('https://cyrisia.com/api/titles'), headers: const {'User-Agent': _ua})
           .timeout(const Duration(seconds: 15));
       if (res.statusCode == 200) {
-        _cyrisiaTitlesCache = jsonDecode(res.body) as List<dynamic>;
+        _cyrisiaTitlesCache = jsonDecode(decodeHttpBody(res)) as List<dynamic>;
       }
     }
     final list = _cyrisiaTitlesCache ?? const [];
@@ -812,14 +1031,13 @@ class UnifiedNovelService {
   }
 
   /// Merges and deduplicates volumes across Official, AnimeAnyway, Cyrisia, Sway,
-  /// and Internet Archive by canonical volume number / normalized title, keeping
+  /// and Internet Archive by canonical scoped volume key (preserving Year/Arc/Part
+  /// qualifiers such as `y3:vol:5` vs `y2:vol:5` vs `main:vol:5`), keeping
   /// higher-priority Official / readable editions when overlap occurs.
   static List<NovelVolume> mergeAndDeduplicateVolumes(List<NovelVolume> all) {
     final merged = <String, NovelVolume>{};
     for (final v in all) {
-      final key = v.volumeNumber != null
-          ? 'vol:${_formatCanonicalVol(v.volumeNumber!)}'
-          : 'title:${normTitle(v.title)}';
+      final key = canonicalVolumeKey(v);
       final prev = merged[key];
       if (prev == null) {
         merged[key] = v;
@@ -1019,17 +1237,33 @@ class UnifiedNovelService {
     final tasks = <Future<void>>[];
 
     // 1. Check AnimeAnyway matching volumes (latest translations like COTE Y3V5)
+    final candidateNorms = <String>{
+      targetNorm,
+      normTitle(_stripNovelEditionSuffix(summary.title)),
+      for (final alt in summary.altTitles) ...[
+        normTitle(alt),
+        normTitle(_stripNovelEditionSuffix(alt)),
+      ],
+    }..removeWhere((n) => n.isEmpty);
+    if (candidateNorms.any((n) => n.contains('youkosojitsuryoku'))) {
+      candidateNorms.add('classroomoftheelite');
+    }
+
     tasks.add(() async {
       try {
         final aaVols = await _fetchAnimeAnywayVolumes();
         for (final v in aaVols) {
           final st = _aaSeriesIndex[v.id]?.seriesTitle ?? '';
           final stNorm = normTitle(st);
-          if (stNorm == targetNorm ||
-              (targetNorm.length >= 6 &&
-                  (stNorm.contains(targetNorm) || targetNorm.contains(stNorm)))) {
+          final stBaseNorm = normTitle(_stripNovelEditionSuffix(st));
+          final matches = candidateNorms.any((cn) =>
+              stNorm == cn ||
+              stBaseNorm == cn ||
+              (cn.length >= 6 &&
+                  (stNorm.contains(cn) || cn.contains(stNorm) ||
+                      stBaseNorm.contains(cn) || cn.contains(stBaseNorm))));
+          if (matches) {
             volumes.add(v);
-            if (!sourcesUsed.contains('AnimeAnyway')) sourcesUsed.add('AnimeAnyway');
           }
         }
       } catch (_) {}
@@ -1068,7 +1302,7 @@ class UnifiedNovelService {
             final res = resPair[idx];
             if (res.statusCode != 200) continue;
             final lang = idx == 0 ? 'en' : 'ut';
-            final data = jsonDecode(res.body) as Map<String, dynamic>;
+            final data = jsonDecode(decodeHttpBody(res)) as Map<String, dynamic>;
             if (malId == null && data['mal_id'] is int) malId = data['mal_id'] as int;
             if (primaryDescription.isEmpty) {
               final rawDesc = (data['book_description']?['description'] ?? data['description'] ?? '').toString();
@@ -1128,7 +1362,7 @@ class UnifiedNovelService {
             .get(Uri.parse(seriesUrl), headers: const {'User-Agent': _ua})
             .timeout(const Duration(seconds: 12));
         if (res.statusCode == 200) {
-          final cyVols = _parseCyrisiaSeriesPage(res.body, summary.title);
+          final cyVols = _parseCyrisiaSeriesPage(decodeHttpBody(res), summary.title);
           if (cyVols.isNotEmpty) {
             volumes.addAll(cyVols);
             if (!sourcesUsed.contains('Cyrisia')) sourcesUsed.add('Cyrisia');
@@ -1220,18 +1454,25 @@ class UnifiedNovelService {
 
     final merged = mergeAndDeduplicateVolumes(volumes);
 
-    // Sort volumes with newest release / highest volume number first cleanly
-    merged.sort((a, b) {
-      final ad = a.releaseDate ?? '';
-      final bd = b.releaseDate ?? '';
-      if (ad.isNotEmpty && bd.isNotEmpty && ad != bd) {
-        return bd.compareTo(ad);
+    // Sort volumes with highest Year/Arc & volume number first cleanly.
+    merged.sort((a, b) => compareVolumes(a, b, ascending: false));
+
+    // Derive sourcesUsed strictly from the final merged volume list so filter
+    // chips always match the sources actually present.
+    final finalSourcesUsed = <String>[];
+    for (final v in merged) {
+      final label = switch (v.sourceName) {
+        'animeanyway' => 'AnimeAnyway',
+        'bunkobon' => 'Bunkobon',
+        'cyrisia' => 'Cyrisia',
+        'sway' => 'Sway Translations',
+        'archive_org' => 'Internet Archive',
+        _ => v.sourceName,
+      };
+      if (label.isNotEmpty && !finalSourcesUsed.contains(label)) {
+        finalSourcesUsed.add(label);
       }
-      final an = a.volumeNumber ?? -1;
-      final bn = b.volumeNumber ?? -1;
-      if (an != bn) return bn.compareTo(an);
-      return b.title.compareTo(a.title);
-    });
+    }
 
     final finalDescription = primaryDescription.isNotEmpty
         ? primaryDescription
@@ -1247,7 +1488,7 @@ class UnifiedNovelService {
       description: finalDescription,
       genres: genres,
       volumes: merged,
-      sourcesUsed: sourcesUsed,
+      sourcesUsed: finalSourcesUsed,
     );
   }
 
@@ -1487,6 +1728,10 @@ class UnifiedNovelService {
     String sanityImagePrefix = _defaultAaSanityPrefix,
   }) {
     final ch = data['props']?['pageProps']?['chapter'] as Map<String, dynamic>?;
+    final payloadTitle = (ch?['title'] as String? ?? '').trim();
+    final effectiveTitle = chapterTitle.trim().isNotEmpty
+        ? chapterTitle.trim()
+        : payloadTitle;
     final content = (ch?['content'] as List<dynamic>?) ?? const [];
     final paragraphs = <String>[];
     final blocks = <NovelContentBlock>[];
@@ -1536,25 +1781,80 @@ class UnifiedNovelService {
     }
 
     return EpubChapterSection(
-      title: chapterTitle,
+      title: effectiveTitle,
       paragraphs: paragraphs,
       blocks: blocks,
     );
+  }
+
+  Future<http.Response> _fetchAnimeAnywayChapterWithRecovery(
+    NovelChapter chapter,
+  ) async {
+    final triedUrls = <String>{};
+    Future<http.Response> attemptGet(String url) {
+      triedUrls.add(url);
+      return _client
+          .get(Uri.parse(url), headers: const {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 15));
+    }
+
+    var res = await attemptGet(chapter.url);
+    if (res.statusCode != 404) return res;
+
+    // Step 1: try alternate route (/$seriesSlug/$volKey/$ck <-> /$volKey/$ck) once.
+    final altUrl = alternateAnimeAnywayUrl(chapter);
+    if (altUrl != null && !triedUrls.contains(altUrl)) {
+      res = await attemptGet(altUrl);
+      if (res.statusCode != 404) return res;
+    }
+
+    // Step 2: invalidate cached /volumes index, re-fetch once to pick up updated slug.
+    invalidateAnimeAnywayCache();
+    final refreshedVols = await _fetchAnimeAnywayVolumes(forceRefresh: true);
+    NovelChapter? refreshedMatch;
+    final targetVol = (chapter.volKeyword ?? '').trim().toLowerCase();
+    final targetCh = (chapter.chKeyword ?? '').trim().toLowerCase();
+    for (final v in refreshedVols) {
+      for (final c in v.chapters) {
+        final cVol = (c.volKeyword ?? '').trim().toLowerCase();
+        final cCh = (c.chKeyword ?? '').trim().toLowerCase();
+        if (targetVol.isNotEmpty &&
+            targetCh.isNotEmpty &&
+            cVol == targetVol &&
+            cCh == targetCh) {
+          refreshedMatch = c;
+          break;
+        }
+      }
+      if (refreshedMatch != null) break;
+    }
+    if (refreshedMatch != null && !triedUrls.contains(refreshedMatch.url)) {
+      res = await attemptGet(refreshedMatch.url);
+      if (res.statusCode != 404) return res;
+    }
+
+    return res;
   }
 
   Future<EpubChapterSection> loadSingleWebChapter(
     NovelVolume volume,
     NovelChapter chapter,
   ) async {
-    final res = await _client
-        .get(Uri.parse(chapter.url), headers: const {'User-Agent': _ua})
-        .timeout(const Duration(seconds: 15));
+    final res = volume.readerType == 'animeanyway'
+        ? await _fetchAnimeAnywayChapterWithRecovery(chapter)
+        : await _client
+            .get(Uri.parse(chapter.url), headers: const {'User-Agent': _ua})
+            .timeout(const Duration(seconds: 15));
+    if (res.statusCode == 404 && volume.readerType == 'animeanyway') {
+      throw Exception('Chapter unavailable or site under maintenance');
+    }
     if (res.statusCode != 200) {
       throw Exception('HTTP ${res.statusCode}');
     }
 
+    final body = decodeHttpBody(res);
     if (volume.readerType == 'animeanyway') {
-      final m = RegExp(r'__NEXT_DATA__[^>]*>(.*?)</script>', dotAll: true).firstMatch(res.body);
+      final m = RegExp(r'__NEXT_DATA__[^>]*>(.*?)</script>', dotAll: true).firstMatch(body);
       if (m != null) {
         final data = jsonDecode(m.group(1)!) as Map<String, dynamic>;
         return parseAnimeAnywayNextData(
@@ -1566,7 +1866,7 @@ class UnifiedNovelService {
     }
 
     // Cyrisia `.txt` chapter page (`<article id="ch-text">`)
-    final doc = html_parser.parse(res.body);
+    final doc = html_parser.parse(body);
     final article = doc.querySelector('#ch-text') ?? doc.querySelector('article');
     if (article != null) {
       final parsed = EpubReaderService.extractContentFromHtml(
@@ -1584,7 +1884,7 @@ class UnifiedNovelService {
       );
     }
     final fallback = EpubReaderService.extractContentFromHtml(
-      res.body,
+      body,
       baseUrl: chapter.url,
       imageHeaders: {
         'User-Agent': _ua,

@@ -2633,6 +2633,11 @@ void main() {
         expect(find.text('Live Action Source'), findsOneWidget);
         expect(find.text('Subtitle Provider'), findsOneWidget);
         expect(find.text('Manga & Novels Source'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text('Custom OAuth (Advanced)'),
+          250,
+          scrollable: find.byType(Scrollable).first,
+        );
         expect(find.text('Custom OAuth (Advanced)'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },

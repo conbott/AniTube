@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import '../models/manga.dart';
 import '../utils/search_relevance.dart';
+import '../utils/text_encoding_helper.dart';
 
 class ComixChapterPagesResult {
   final List<MangaPageItem> pages;
@@ -222,7 +223,7 @@ class ComixService {
       throw Exception('Comix HTTP ${res.statusCode} on $path');
     }
 
-    final decoded = jsonDecode(res.body);
+    final decoded = jsonDecode(decodeHttpBody(res));
     if (res.headers['x-enc'] == '2' && decoded is Map<String, dynamic> && decoded['e'] is String) {
       return decryptEnc2(decoded['e'] as String);
     }

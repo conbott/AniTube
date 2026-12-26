@@ -5,16 +5,19 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show DeviceOrientation, SystemChrome;
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:fvp/fvp.dart' as fvp;
 import 'core/services/storage_service.dart';
 import 'core/services/anilist_service.dart';
 import 'core/services/appwrite_sync_service.dart';
+import 'core/services/background_notification_worker.dart';
 import 'core/services/doh_http_client.dart';
 import 'core/services/google_sync_service.dart';
 import 'core/services/hianime_scraper.dart';
 import 'core/services/gogo_scraper.dart';
 import 'core/services/animegg_scraper.dart';
 import 'core/services/download_service.dart';
+import 'core/services/os_notification_service.dart';
 import 'core/theme/app_theme.dart';
 import 'providers/settings_provider.dart';
 import 'providers/bookmark_provider.dart';
@@ -71,7 +74,14 @@ void main() async {
     // Initialize Local Storage & restore durable local backup snapshot if needed
     _logError('Initializing StorageService...');
     final storage = await StorageService.init();
+    final prefs = await SharedPreferences.getInstance();
+    await OsNotificationService.instance.init(prefs);
+    await initializeAndroidBackgroundWorker();
     final settingsProvider = SettingsProvider(storage);
+    await syncAndroidBackgroundWorkerSchedule(
+      notifyAnime: settingsProvider.notifyAnimeEpisodes,
+      notifyManga: settingsProvider.notifyMangaChapters,
+    );
     final bookmarkProvider = BookmarkProvider(storage);
     final historyProvider = HistoryProvider(storage);
     settingsProvider.attachSyncProviders(
@@ -115,6 +125,24 @@ void main() async {
     final gogoScraper = GogoScraper();
     final animeggScraper = AnimeggScraper();
     final downloadService = DownloadService();
+    final animeProvider = AnimeProvider(aniListService, storage: storage)
+      ..attachNotificationHooks(
+        bookmarks: bookmarkProvider,
+        settings: settingsProvider,
+        notifications: OsNotificationService.instance,
+        onPeriodicRefresh: () {
+          unawaited(
+            bookmarkProvider.checkFollowedMangaForUpdates(
+              historyProvider: historyProvider,
+              notifications: OsNotificationService.instance,
+              notificationsEnabled: settingsProvider.notifyMangaChapters,
+            ),
+          );
+        },
+      )
+      ..setIncludeNsfw(initialNsfw, reload: false)
+      ..startAutoRefreshTimer(interval: const Duration(minutes: 30))
+      ..fetchHomeData();
 
     runApp(
       MultiProvider(
@@ -123,11 +151,7 @@ void main() async {
           ChangeNotifierProvider.value(value: bookmarkProvider),
           ChangeNotifierProvider.value(value: historyProvider),
           ChangeNotifierProvider(create: (_) => DownloadProvider(storage, downloadService)),
-          ChangeNotifierProvider(
-            create: (_) => AnimeProvider(aniListService, storage: storage)
-              ..setIncludeNsfw(initialNsfw, reload: false)
-              ..fetchHomeData(),
-          ),
+          ChangeNotifierProvider.value(value: animeProvider),
           ChangeNotifierProvider(
             create: (_) => PlayerProvider(
               hianimeScraper,

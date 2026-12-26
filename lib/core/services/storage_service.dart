@@ -8,6 +8,7 @@ import '../models/watch_history.dart';
 import '../models/user_profile.dart';
 import '../models/downloaded_episode.dart';
 import '../models/downloaded_epub.dart';
+import '../utils/text_encoding_helper.dart';
 
 class StorageService {
   static const String _keySubscriptions = 'anitube_subscriptions';
@@ -30,6 +31,7 @@ class StorageService {
   static const String _keyDeletedSubscriptions = 'anitube_deleted_subscriptions';
   static const String _keyMangaBookmarkUpdatedAt = 'anitube_manga_bookmark_updated_at';
   static const String _keyDeletedMangaBookmarks = 'anitube_deleted_manga_bookmarks';
+  static const String _keyMangaUpdateStates = 'anitube_manga_update_states';
   static const String _keyLastSyncedCloudSignature = 'anitube_last_synced_cloud_sig';
 
   static final DateTime _epochUtc = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
@@ -61,12 +63,40 @@ class StorageService {
   }
 
   // --- Subscriptions (Bookmarks) ---
+  static Anime _repairAnimeTitles(Anime a) {
+    final t = repairMojibake(a.title);
+    final e = repairMojibake(a.englishTitle);
+    final n = repairMojibake(a.nativeTitle);
+    if (t == a.title && e == a.englishTitle && n == a.nativeTitle) return a;
+    return a.copyWith(title: t, englishTitle: e, nativeTitle: n);
+  }
+
+  static MangaSummary _repairMangaSummaryTitles(MangaSummary m) {
+    final t = repairMojibake(m.title);
+    final lc = repairMojibake(m.latestChapter);
+    final alts = m.altTitles.map(repairMojibake).toList();
+    if (t == m.title && lc == m.latestChapter && _listsEqual(alts, m.altTitles)) {
+      return m;
+    }
+    return m.copyWith(title: t, latestChapter: lc, altTitles: alts);
+  }
+
+  static bool _listsEqual(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
   List<Anime> loadSubscriptions() {
     final raw = _prefs.getStringList(_keySubscriptions) ?? [];
     return raw
         .map((item) {
           try {
-            return Anime.fromJson(jsonDecode(item) as Map<String, dynamic>);
+            return _repairAnimeTitles(
+              Anime.fromJson(jsonDecode(item) as Map<String, dynamic>),
+            );
           } catch (_) {
             return null;
           }
@@ -76,7 +106,7 @@ class StorageService {
   }
 
   Future<void> saveSubscriptions(List<Anime> list) async {
-    final raw = list.map((a) => jsonEncode(a.toJson())).toList();
+    final raw = list.map((a) => jsonEncode(_repairAnimeTitles(a).toJson())).toList();
     await _prefs.setStringList(_keySubscriptions, raw);
   }
 
@@ -86,7 +116,9 @@ class StorageService {
     return raw
         .map((item) {
           try {
-            return MangaSummary.fromJson(jsonDecode(item) as Map<String, dynamic>);
+            return _repairMangaSummaryTitles(
+              MangaSummary.fromJson(jsonDecode(item) as Map<String, dynamic>),
+            );
           } catch (_) {
             return null;
           }
@@ -96,8 +128,39 @@ class StorageService {
   }
 
   Future<void> saveMangaBookmarks(List<MangaSummary> list) async {
-    final raw = list.map((m) => jsonEncode(m.toJson())).toList();
+    final raw =
+        list.map((m) => jsonEncode(_repairMangaSummaryTitles(m).toJson())).toList();
     await _prefs.setStringList(_keyMangaBookmarks, raw);
+  }
+
+  // --- Per-Followed-Manga Update Tracker ---
+  Map<String, MangaUpdateState> loadMangaUpdateStates() {
+    final raw = _prefs.getString(_keyMangaUpdateStates);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final out = <String, MangaUpdateState>{};
+      decoded.forEach((k, v) {
+        if (k.isNotEmpty && v is Map<String, dynamic>) {
+          out[k] = MangaUpdateState.fromJson({...v, 'key': k});
+        }
+      });
+      return out;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveMangaUpdateStates(Map<String, MangaUpdateState> map) async {
+    if (map.isEmpty) {
+      await _prefs.remove(_keyMangaUpdateStates);
+      return;
+    }
+    final encoded = <String, dynamic>{};
+    map.forEach((k, v) {
+      if (k.isNotEmpty) encoded[k] = v.toJson();
+    });
+    await _prefs.setString(_keyMangaUpdateStates, jsonEncode(encoded));
   }
 
   Map<int, DateTime> _loadIntDateMap(String key) {
@@ -276,8 +339,25 @@ class StorageService {
     return raw
         .map((item) {
           try {
-            return WatchHistoryItem.fromJson(
+            final parsed = WatchHistoryItem.fromJson(
                 jsonDecode(item) as Map<String, dynamic>);
+            final repaired = repairMojibake(parsed.animeTitle);
+            if (repaired == parsed.animeTitle) return parsed;
+            return WatchHistoryItem(
+              animeId: parsed.animeId,
+              malId: parsed.malId,
+              animeTitle: repaired,
+              animeCover: parsed.animeCover,
+              episodeNumber: parsed.episodeNumber,
+              episodeId: parsed.episodeId,
+              totalEpisodes: parsed.totalEpisodes,
+              positionMs: parsed.positionMs,
+              durationMs: parsed.durationMs,
+              category: parsed.category,
+              mediaSlug: parsed.mediaSlug,
+              mediaFormat: parsed.mediaFormat,
+              updatedAt: parsed.updatedAt,
+            );
           } catch (_) {
             return null;
           }
@@ -417,8 +497,27 @@ class StorageService {
     return raw
         .map((item) {
           try {
-            return ReadHistoryItem.fromJson(
+            final parsed = ReadHistoryItem.fromJson(
                 jsonDecode(item) as Map<String, dynamic>);
+            final repaired = repairMojibake(parsed.title);
+            if (repaired == parsed.title) return parsed;
+            return ReadHistoryItem(
+              seriesId: parsed.seriesId,
+              source: parsed.source,
+              type: parsed.type,
+              title: repaired,
+              coverImage: parsed.coverImage,
+              seriesUrl: parsed.seriesUrl,
+              chapterId: parsed.chapterId,
+              chapterTitle: repairMojibake(parsed.chapterTitle),
+              chapterNumber: parsed.chapterNumber,
+              chapterIndex: parsed.chapterIndex,
+              volumeIndex: parsed.volumeIndex,
+              volumeTitle: parsed.volumeTitle,
+              pageIndex: parsed.pageIndex,
+              totalPages: parsed.totalPages,
+              updatedAt: parsed.updatedAt,
+            );
           } catch (_) {
             return null;
           }

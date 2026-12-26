@@ -7,6 +7,7 @@ import '../models/manga.dart';
 import '../utils/manga_deduplicator.dart';
 import '../utils/network_error_helper.dart';
 import '../utils/search_relevance.dart';
+import '../utils/text_encoding_helper.dart';
 import 'doh_http_client.dart';
 
 /// Official MangaDex REST JSON v5 API client (`https://api.mangadex.org`).
@@ -279,7 +280,7 @@ class MangaDexService {
     final res = await _get(_buildApiUri('/manga', params));
     if (res == null || res.statusCode != 200) return const [];
     try {
-      final decoded = jsonDecode(res.body);
+      final decoded = jsonDecode(decodeHttpBody(res));
       if (decoded is! Map<String, dynamic>) {
         lastError = 'MangaDex returned unexpected JSON structure.';
         return const [];
@@ -332,7 +333,7 @@ class MangaDexService {
     final res = await _get(_buildApiUri('/manga', params));
     if (res == null || res.statusCode != 200) return const [];
     try {
-      final decoded = jsonDecode(res.body);
+      final decoded = jsonDecode(decodeHttpBody(res));
       if (decoded is! Map<String, dynamic>) {
         lastError = 'MangaDex returned unexpected JSON structure.';
         return const [];
@@ -681,7 +682,7 @@ class MangaDexService {
       final detailRes = await _get(detailUri);
       Map<String, dynamic>? mangaData;
       if (detailRes != null && detailRes.statusCode == 200) {
-        final decoded = jsonDecode(detailRes.body);
+        final decoded = jsonDecode(decodeHttpBody(detailRes));
         if (decoded is Map<String, dynamic> && decoded['data'] is Map<String, dynamic>) {
           mangaData = decoded['data'] as Map<String, dynamic>;
         }
@@ -701,7 +702,7 @@ class MangaDexService {
         });
         final feedRes = await _get(feedUri);
         if (feedRes == null || feedRes.statusCode != 200) break;
-        final decoded = jsonDecode(feedRes.body);
+        final decoded = jsonDecode(decodeHttpBody(feedRes));
         if (decoded is! Map<String, dynamic>) break;
         final pageChapters = parseFeedChaptersJson(decoded);
         allChapters.addAll(pageChapters);
@@ -813,6 +814,84 @@ class MangaDexService {
 
   /// Parses `/manga/{id}/feed` JSON, skipping chapters with `externalUrl != null`
   /// or `pages == 0`, and attaching `scanlation_group` credit.
+  /// Batch-fetches latest chapter metadata for up to 50 MangaDex IDs per request.
+  /// Falls back to a single-item `/feed?limit=1&order[chapter]=desc` call only
+  /// when `attributes.lastChapter` is empty (common for ongoing series).
+  Future<Map<String, ({String latestChapter, double chapterNumber, String? updatedAt})>>
+      fetchBatchLatestChapters(List<String> mangaIds) async {
+    final cleanIds =
+        mangaIds.map((id) => id.trim()).where((id) => id.isNotEmpty).toSet().toList();
+    if (cleanIds.isEmpty) return const {};
+
+    final result =
+        <String, ({String latestChapter, double chapterNumber, String? updatedAt})>{};
+    final missingFeedIds = <String>[];
+
+    for (int start = 0; start < cleanIds.length; start += 50) {
+      final chunk = cleanIds.sublist(start, (start + 50).clamp(0, cleanIds.length));
+      final uri = _buildApiUri('/manga', {
+        'ids[]': chunk,
+        'limit': '${chunk.length}',
+        'contentRating[]': const ['safe', 'suggestive', 'erotica', 'pornographic'],
+      });
+      final res = await _get(uri);
+      if (res == null || res.statusCode != 200) continue;
+      final decoded = jsonDecode(decodeHttpBody(res));
+      if (decoded is! Map<String, dynamic>) continue;
+      final list = (decoded['data'] as List<dynamic>?) ?? const [];
+      for (final raw in list.whereType<Map<String, dynamic>>()) {
+        final id = (raw['id'] ?? '').toString().trim();
+        if (id.isEmpty) continue;
+        final attrs = _asMap(raw['attributes']);
+        final lastChStr = (attrs['lastChapter'] ?? '').toString().trim();
+        final updatedAt = attrs['updatedAt']?.toString();
+        final chNum = MangaUpdateState.parseChapterNumber(lastChStr);
+        if (chNum > 0) {
+          result[id] = (
+            latestChapter: 'Ch. ${MangaUpdateState.formatChapterNumber(chNum)}',
+            chapterNumber: chNum,
+            updatedAt: updatedAt,
+          );
+        } else {
+          missingFeedIds.add(id);
+        }
+      }
+    }
+
+    // Politely check `/feed?limit=1` (concurrency cap 2) only for ongoing titles without `lastChapter`.
+    for (int start = 0; start < missingFeedIds.length; start += 2) {
+      final pair =
+          missingFeedIds.sublist(start, (start + 2).clamp(0, missingFeedIds.length));
+      await Future.wait(pair.map((id) async {
+        final feedUri = _buildApiUri('/manga/$id/feed', {
+          'translatedLanguage[]': const ['en'],
+          'contentRating[]': const ['safe', 'suggestive', 'erotica', 'pornographic'],
+          'order[chapter]': 'desc',
+          'limit': '1',
+        });
+        final feedRes = await _get(feedUri);
+        if (feedRes == null || feedRes.statusCode != 200) return;
+        final decoded = jsonDecode(decodeHttpBody(feedRes));
+        if (decoded is! Map<String, dynamic>) return;
+        final chapters = parseFeedChaptersJson(decoded);
+        if (chapters.isEmpty) return;
+        final latest = chapters.first;
+        final chNum = latest.chapterNumber > 0
+            ? latest.chapterNumber
+            : MangaUpdateState.parseChapterNumber(latest.title);
+        if (chNum > 0) {
+          result[id] = (
+            latestChapter: 'Ch. ${MangaUpdateState.formatChapterNumber(chNum)}',
+            chapterNumber: chNum,
+            updatedAt: latest.uploadDate,
+          );
+        }
+      }));
+    }
+
+    return result;
+  }
+
   static List<MangaChapter> parseFeedChaptersJson(Map<String, dynamic> feedJson) {
     final rawList = _asList(feedJson['data']);
     final chapters = <MangaChapter>[];
@@ -888,7 +967,7 @@ class MangaDexService {
     if (res == null || res.statusCode != 200) return const [];
 
     try {
-      final decoded = jsonDecode(res.body);
+      final decoded = jsonDecode(decodeHttpBody(res));
       if (decoded is! Map<String, dynamic>) return const [];
       final pages = parseAtHomeJson(decoded);
       if (pages.isNotEmpty) {

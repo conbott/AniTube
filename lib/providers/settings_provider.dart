@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import '../core/models/user_profile.dart';
 import '../core/services/appwrite_sync_service.dart';
+import '../core/services/background_notification_worker.dart';
 import '../core/services/doh_http_client.dart';
 import '../core/services/google_sync_service.dart';
+import '../core/services/os_notification_service.dart';
 import '../core/services/storage_service.dart';
 import '../core/services/tracker_sync_service.dart';
 import 'bookmark_provider.dart';
@@ -67,6 +69,8 @@ class SettingsProvider with ChangeNotifier {
   String get aiFilter => _profile.aiFilter;
   bool get useDnsOverHttps => _profile.useDnsOverHttps;
   bool get showNsfw => _profile.showNsfw;
+  bool get notifyAnimeEpisodes => _profile.notifyAnimeEpisodes;
+  bool get notifyMangaChapters => _profile.notifyMangaChapters;
   bool get isGoogleSignedIn => _profile.isGoogleSignedIn;
   String? get googleEmail => _profile.googleEmail;
   String? get googleName => _profile.googleName;
@@ -97,6 +101,8 @@ class SettingsProvider with ChangeNotifier {
     String? aiFilter,
     bool? useDnsOverHttps,
     bool? showNsfw,
+    bool? notifyAnimeEpisodes,
+    bool? notifyMangaChapters,
     String? googleEmail,
     String? googleName,
     String? googleRefreshToken,
@@ -124,6 +130,8 @@ class SettingsProvider with ChangeNotifier {
       aiFilter: aiFilter,
       useDnsOverHttps: useDnsOverHttps,
       showNsfw: showNsfw,
+      notifyAnimeEpisodes: notifyAnimeEpisodes,
+      notifyMangaChapters: notifyMangaChapters,
       googleEmail: googleEmail,
       googleName: googleName,
       googleRefreshToken: googleRefreshToken,
@@ -144,6 +152,25 @@ class SettingsProvider with ChangeNotifier {
 
   Future<void> toggleShowNsfw(bool value) async {
     await updateProfile(showNsfw: value);
+  }
+
+  Future<void> toggleNotifyAnimeEpisodes(bool value) async {
+    await updateProfile(notifyAnimeEpisodes: value);
+    if (!value) {
+      await OsNotificationService.instance.cancelScheduledEpisodeAlerts();
+    }
+    await syncAndroidBackgroundWorkerSchedule(
+      notifyAnime: value,
+      notifyManga: _profile.notifyMangaChapters,
+    );
+  }
+
+  Future<void> toggleNotifyMangaChapters(bool value) async {
+    await updateProfile(notifyMangaChapters: value);
+    await syncAndroidBackgroundWorkerSchedule(
+      notifyAnime: _profile.notifyAnimeEpisodes,
+      notifyManga: value,
+    );
   }
 
   /// Default 1-click Google Sign-In via Appwrite Cloud, OR uses custom Google OAuth
