@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.gradle.api.GradleException
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -7,6 +8,16 @@ plugins {
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val hasReleaseKeystore = keystorePropertiesFile.exists()
+if (hasReleaseKeystore) {
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+}
+val requireReleaseKeystore =
+    (project.findProperty("requireReleaseKeystore") as String?)
+        ?.toBooleanStrictOrNull() == true
 
 android {
     namespace = "com.anitube.anitube"
@@ -41,11 +52,30 @@ android {
         manifestPlaceholders["appwriteProjectId"] = appwritePid.trim()
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                val storeFilePath = keystoreProperties.getProperty("storeFile")?.trim().orEmpty()
+                if (storeFilePath.isNotEmpty()) {
+                    storeFile = rootProject.file(storeFilePath)
+                }
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (requireReleaseKeystore) {
+                throw GradleException("Missing android/key.properties for release signing.")
+            } else {
+                // Local dev convenience fallback when building without a release keystore.
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
     }
 }

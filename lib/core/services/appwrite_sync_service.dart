@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show File, HttpServer, InternetAddress, Platform, Process;
+import 'dart:io' show File, HttpRequest, HttpServer, InternetAddress, Platform, Process;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
@@ -111,6 +111,32 @@ class AppwriteSyncService {
   String? _cachedUserId;
   bool _didInitialPullThisSession = false;
   Future<bool>? _inFlightSync;
+  HttpServer? _pendingOAuthServer;
+  StreamSubscription<HttpRequest>? _pendingOAuthSub;
+  Completer<Uri?>? _pendingOAuthCompleter;
+
+  @visibleForTesting
+  Future<bool> Function(String url)? debugLaunchExternalUrl;
+
+  /// Immediately cancels any active desktop loopback OAuth sign-in flow,
+  /// closing the local HTTP server and resolving the pending future with `null`.
+  Future<void> cancelPendingOAuth() async {
+    final completer = _pendingOAuthCompleter;
+    _pendingOAuthCompleter = null;
+    final sub = _pendingOAuthSub;
+    _pendingOAuthSub = null;
+    final srv = _pendingOAuthServer;
+    _pendingOAuthServer = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(null);
+    }
+    try {
+      await sub?.cancel();
+    } catch (_) {}
+    try {
+      await srv?.close(force: true);
+    } catch (_) {}
+  }
 
   bool get isInitialized =>
       _activeEndpoint != null &&
@@ -426,6 +452,7 @@ class AppwriteSyncService {
   }
 
   Future<Uri?> _runDesktopOAuthFlow(String pid) async {
+    await cancelPendingOAuth();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final port = server.port;
     final redirect = 'http://127.0.0.1:$port/appwrite_callback';
@@ -436,19 +463,23 @@ class AppwriteSyncService {
     );
 
     final completer = Completer<Uri?>();
-    late final StreamSubscription sub;
-    sub = server.listen((req) async {
-      final uri = req.uri;
-      if (uri.path != '/appwrite_callback') {
-        req.response.statusCode = 404;
-        await req.response.close();
-        return;
-      }
+    late final StreamSubscription<HttpRequest> sub;
+    _pendingOAuthServer = server;
+    _pendingOAuthCompleter = completer;
 
-      req.response.statusCode = 200;
-      req.response.headers.set('Content-Type', 'text/html; charset=utf-8');
-      final hasErr = uri.queryParameters.containsKey('error');
-      req.response.write('''
+    sub = server.listen(
+      (req) async {
+        final uri = req.uri;
+        if (uri.path != '/appwrite_callback') {
+          req.response.statusCode = 404;
+          await req.response.close();
+          return;
+        }
+
+        req.response.statusCode = 200;
+        req.response.headers.set('Content-Type', 'text/html; charset=utf-8');
+        final hasErr = uri.queryParameters.containsKey('error');
+        req.response.write('''
 <!DOCTYPE html>
 <html>
   <head><meta charset="utf-8"><title>AniTube Sync</title></head>
@@ -462,31 +493,50 @@ class AppwriteSyncService {
   </body>
 </html>
 ''');
-      await req.response.close();
-      if (!completer.isCompleted) {
-        completer.complete(uri);
-      }
-      await sub.cancel();
-      await server.close(force: true);
-    });
-
-    final launched = await _launchExternalUrl(authUrl.toString());
-    if (!launched) {
-      await sub.cancel();
-      await server.close(force: true);
-      throw StateError('Could not open browser for Appwrite Google Sign-In.');
-    }
+        await req.response.close();
+        if (!completer.isCompleted) {
+          completer.complete(uri);
+        }
+      },
+      onError: (_) {
+        if (!completer.isCompleted) completer.complete(null);
+      },
+      onDone: () {
+        if (!completer.isCompleted) completer.complete(null);
+      },
+    );
+    _pendingOAuthSub = sub;
 
     try {
+      final launched = await _launchExternalUrl(authUrl.toString());
+      if (!launched) {
+        throw StateError('Could not open browser for Appwrite Google Sign-In.');
+      }
       return await completer.future.timeout(const Duration(minutes: 3));
     } on TimeoutException {
-      await sub.cancel();
-      await server.close(force: true);
       return null;
+    } finally {
+      if (identical(_pendingOAuthCompleter, completer)) {
+        _pendingOAuthCompleter = null;
+      }
+      if (identical(_pendingOAuthSub, sub)) {
+        _pendingOAuthSub = null;
+      }
+      if (identical(_pendingOAuthServer, server)) {
+        _pendingOAuthServer = null;
+      }
+      try {
+        await sub.cancel();
+      } catch (_) {}
+      try {
+        await server.close(force: true);
+      } catch (_) {}
     }
   }
 
   Future<bool> _launchExternalUrl(String url) async {
+    final override = debugLaunchExternalUrl;
+    if (override != null) return await override(url);
     final uri = Uri.tryParse(url);
     if (uri != null) {
       try {

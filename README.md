@@ -22,7 +22,7 @@ A cross-platform **Windows & Android** Flutter media client for Anime, Live Acti
 ## Prerequisites
 
 - [Flutter SDK](https://docs.flutter.dev/get-started/install) (Dart SDK `^3.11.5`)
-- **Windows:** Visual Studio with Desktop development with C++ workload
+- **Windows:** Visual Studio with **Desktop development with C++** workload **and** **C++ ATL for latest build tools** (`Microsoft.VisualStudio.Component.VC.ATL`)
 - **Android:** Android SDK & Java / Gradle toolchain
 
 ---
@@ -36,6 +36,8 @@ All external OAuth / API keys are **optional**—AniTube runs out of the box wit
    cp .env.example .env
    ```
 2. Fill in only the keys you need (never commit `.env` or `google_oauth.json`).
+
+> **Security note:** `GOOGLE_CLIENT_SECRET` in `lib/core/services/google_oauth_helper.dart` is strictly optional for non-confidential Google Desktop ("Installed") OAuth clients (which use PKCE) and must **never** hold a confidential Web or server client secret.
 
 ---
 

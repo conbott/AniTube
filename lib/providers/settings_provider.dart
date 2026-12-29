@@ -10,18 +10,85 @@ import '../core/services/tracker_sync_service.dart';
 import 'bookmark_provider.dart';
 import 'history_provider.dart';
 
+enum AccountSwitchChoice {
+  keepAndMerge,
+  clearLocalAndLoadCloud,
+  cancel,
+}
+
+typedef AccountSwitchPrompt = Future<AccountSwitchChoice> Function(
+  String? previousAccountId,
+  String newAccountId,
+);
+
 class SettingsProvider with ChangeNotifier {
   final StorageService _storage;
   late final GoogleSyncService _syncService;
   late UserProfile _profile;
   bool _isSyncing = false;
+  bool _signInCancelled = false;
   BookmarkProvider? _bookmarkProvider;
   HistoryProvider? _historyProvider;
+  TrackerSyncService? _activeTracker;
 
   SettingsProvider(this._storage, {GoogleSyncService? syncService}) {
     _profile = _storage.loadProfile();
     DohHttpClient.setEnabled(_profile.useDnsOverHttps);
     _syncService = syncService ?? GoogleSyncService(_storage);
+  }
+
+  /// Cancels any active desktop OAuth sign-in flow immediately and clears the
+  /// loading state cleanly without throwing.
+  Future<void> cancelPendingSignIn() async {
+    _signInCancelled = true;
+    final awCancel = AppwriteSyncService.instance.cancelPendingOAuth();
+    final gCancel = _syncService.cancelPendingOAuth();
+    final tCancel = _activeTracker?.cancelPendingOAuth();
+    _isSyncing = false;
+    notifyListeners();
+    await Future.wait([
+      awCancel,
+      gCancel,
+      ?tCancel,
+    ]);
+  }
+
+  /// Returns `true` when signing into [newAccountId] would risk merging local
+  /// user data left behind by a different previously synced account.
+  bool needsAccountSwitchConfirmation(String newAccountId) {
+    final prev = _storage.loadLastSyncedAccountId();
+    final next = newAccountId.trim().toLowerCase();
+    if (prev == null || prev.isEmpty || next.isEmpty) return false;
+    if (prev == next) return false;
+    return _storage.hasLocalUserData();
+  }
+
+  Future<bool> _resolveAccountSwitchIfNeeded({
+    required String newAccountId,
+    required bool isAppwrite,
+    AccountSwitchPrompt? onAccountSwitch,
+    AppwriteSyncService? appwriteService,
+  }) async {
+    final normalized = newAccountId.trim().toLowerCase();
+    if (!needsAccountSwitchConfirmation(normalized)) {
+      return true;
+    }
+    final prev = _storage.loadLastSyncedAccountId();
+    if (onAccountSwitch == null) {
+      if (isAppwrite) await (appwriteService ?? AppwriteSyncService.instance).signOut();
+      return false;
+    }
+    final choice = await onAccountSwitch(prev, normalized);
+    if (choice == AccountSwitchChoice.cancel) {
+      if (isAppwrite) await (appwriteService ?? AppwriteSyncService.instance).signOut();
+      return false;
+    }
+    if (choice == AccountSwitchChoice.clearLocalAndLoadCloud) {
+      await _storage.clearLocalAccountData();
+      _bookmarkProvider?.reload();
+      _historyProvider?.reload();
+    }
+    return true;
   }
 
   void reload() {
@@ -178,7 +245,12 @@ class SettingsProvider with ChangeNotifier {
   Future<bool> signInWithGoogle({
     String? clientId,
     String? clientSecret,
+    AccountSwitchPrompt? onAccountSwitch,
+    AppwriteSyncService? appwriteService,
+    Future<({String userId, String email, String? displayName})?> Function()?
+        appwriteSignInOverride,
   }) async {
+    _signInCancelled = false;
     _isSyncing = true;
     notifyListeners();
     try {
@@ -187,13 +259,25 @@ class SettingsProvider with ChangeNotifier {
           clientId: clientId,
           clientSecret: clientSecret,
         );
+        if (_signInCancelled || result == null || result.email.trim().isEmpty) {
+          return false;
+        }
+        final accountId = result.email.trim().toLowerCase();
+        final proceed = await _resolveAccountSwitchIfNeeded(
+          newAccountId: accountId,
+          isAppwrite: false,
+          onAccountSwitch: onAccountSwitch,
+        );
+        if (!proceed || _signInCancelled) return false;
+
         _profile = _profile.copyWith(
           googleClientId: clientId.trim(),
-          googleEmail: result.email,
+          googleEmail: result.email.trim(),
           googleName: result.displayName,
           googleRefreshToken: result.refreshToken,
         );
         await _storage.saveProfile(_profile);
+        await _storage.saveLastSyncedAccountId(accountId);
         await _syncService.syncBidirectional(
           force: true,
           bookmarkProvider: _bookmarkProvider,
@@ -204,19 +288,32 @@ class SettingsProvider with ChangeNotifier {
         return true;
       }
 
-      final awRes = await AppwriteSyncService.instance.signInWithGoogle(
-        customEndpoint: _profile.appwriteEndpoint,
-        customProjectId: _profile.appwriteProjectId,
-      );
-      if (awRes == null || awRes.email.isEmpty) {
+      final aw = appwriteService ?? AppwriteSyncService.instance;
+      final awRes = appwriteSignInOverride != null
+          ? await appwriteSignInOverride()
+          : await aw.signInWithGoogle(
+              customEndpoint: _profile.appwriteEndpoint,
+              customProjectId: _profile.appwriteProjectId,
+            );
+      if (_signInCancelled || awRes == null || awRes.email.trim().isEmpty) {
         return false;
       }
+      final accountId = awRes.email.trim().toLowerCase();
+      final proceed = await _resolveAccountSwitchIfNeeded(
+        newAccountId: accountId,
+        isAppwrite: true,
+        onAccountSwitch: onAccountSwitch,
+        appwriteService: aw,
+      );
+      if (!proceed || _signInCancelled) return false;
+
       _profile = _profile.copyWith(
-        googleEmail: awRes.email,
+        googleEmail: awRes.email.trim(),
         googleName: awRes.displayName,
         googleRefreshToken: 'appwrite',
       );
       await _storage.saveProfile(_profile);
+      await _storage.saveLastSyncedAccountId(accountId);
       await _syncService.syncBidirectional(
         force: true,
         bookmarkProvider: _bookmarkProvider,
@@ -235,8 +332,10 @@ class SettingsProvider with ChangeNotifier {
   Future<bool> signInWithAppwriteEmail({
     required String email,
     required String password,
+    AccountSwitchPrompt? onAccountSwitch,
   }) async {
     if (_isSyncing) return false;
+    _signInCancelled = false;
     _isSyncing = true;
     notifyListeners();
     try {
@@ -246,13 +345,24 @@ class SettingsProvider with ChangeNotifier {
         customEndpoint: _profile.appwriteEndpoint,
         customProjectId: _profile.appwriteProjectId,
       );
-      if (awRes == null || awRes.email.isEmpty) return false;
+      if (_signInCancelled || awRes == null || awRes.email.trim().isEmpty) {
+        return false;
+      }
+      final accountId = awRes.email.trim().toLowerCase();
+      final proceed = await _resolveAccountSwitchIfNeeded(
+        newAccountId: accountId,
+        isAppwrite: true,
+        onAccountSwitch: onAccountSwitch,
+      );
+      if (!proceed || _signInCancelled) return false;
+
       _profile = _profile.copyWith(
-        googleEmail: awRes.email,
+        googleEmail: awRes.email.trim(),
         googleName: awRes.displayName,
         googleRefreshToken: 'appwrite',
       );
       await _storage.saveProfile(_profile);
+      await _storage.saveLastSyncedAccountId(accountId);
       await _syncService.syncBidirectional(
         force: true,
         bookmarkProvider: _bookmarkProvider,
@@ -274,11 +384,15 @@ class SettingsProvider with ChangeNotifier {
     bool triggerSync = true,
   }) async {
     if (email == null || email.trim().isEmpty) return;
-    if (_profile.googleEmail == email.trim() && _profile.googleRefreshToken == 'appwrite') {
+    final cleanEmail = email.trim();
+    if (_storage.loadLastSyncedAccountId() == null) {
+      await _storage.saveLastSyncedAccountId(cleanEmail);
+    }
+    if (_profile.googleEmail == cleanEmail && _profile.googleRefreshToken == 'appwrite') {
       return;
     }
     _profile = _profile.copyWith(
-      googleEmail: email.trim(),
+      googleEmail: cleanEmail,
       googleName: displayName,
       googleRefreshToken: 'appwrite',
     );
@@ -328,9 +442,11 @@ class SettingsProvider with ChangeNotifier {
     String? accessToken,
     TrackerSyncService? trackerService,
   }) async {
+    _signInCancelled = false;
     _isSyncing = true;
     notifyListeners();
     final tracker = trackerService ?? TrackerSyncService();
+    _activeTracker = tracker;
     try {
       String finalUser = (username ?? '').trim();
       String? finalToken = accessToken?.trim();
@@ -341,12 +457,14 @@ class SettingsProvider with ChangeNotifier {
           clientId: clientId,
           directToken: finalToken,
         );
+        if (_signInCancelled) return 0;
         if (authRes != null) {
           finalUser = authRes.username;
           finalToken = authRes.accessToken;
         }
       }
       if (finalUser.isEmpty) {
+        if (_signInCancelled) return 0;
         throw StateError('AniList username, token, or Client ID is required.');
       }
       _profile = _profile.copyWith(
@@ -362,6 +480,7 @@ class SettingsProvider with ChangeNotifier {
       _syncService.scheduleAutoSync();
       return count;
     } finally {
+      if (identical(_activeTracker, tracker)) _activeTracker = null;
       _isSyncing = false;
       notifyListeners();
     }
@@ -378,12 +497,14 @@ class SettingsProvider with ChangeNotifier {
     required String clientId,
     TrackerSyncService? trackerService,
   }) async {
+    _signInCancelled = false;
     _isSyncing = true;
     notifyListeners();
     final tracker = trackerService ?? TrackerSyncService();
+    _activeTracker = tracker;
     try {
       final res = await tracker.signInMal(clientId: clientId);
-      if (res == null) return 0;
+      if (_signInCancelled || res == null) return 0;
       _profile = _profile.copyWith(
         malUsername: res.username,
         malAccessToken: res.accessToken,
@@ -397,6 +518,7 @@ class SettingsProvider with ChangeNotifier {
       _syncService.scheduleAutoSync();
       return count;
     } finally {
+      if (identical(_activeTracker, tracker)) _activeTracker = null;
       _isSyncing = false;
       notifyListeners();
     }

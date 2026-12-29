@@ -692,11 +692,15 @@ class SettingsScreen extends StatelessWidget {
                       if (!settings.isGoogleSignedIn) ...[
                         ElevatedButton.icon(
                           onPressed: settings.isSyncing
-                              ? null
+                              ? () => settings.cancelPendingSignIn()
                               : () => _handleGoogleSignIn(context, settings),
                           style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.white,
-                            foregroundColor: const Color(0xFF1F1F1F),
+                            backgroundColor: settings.isSyncing
+                                ? const Color(0xFF2B2B2B)
+                                : Colors.white,
+                            foregroundColor: settings.isSyncing
+                                ? Colors.white
+                                : const Color(0xFF1F1F1F),
                             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                           ),
                           icon: settings.isSyncing
@@ -705,13 +709,13 @@ class SettingsScreen extends StatelessWidget {
                                   height: 14,
                                   child: CircularProgressIndicator(
                                     strokeWidth: 2,
-                                    color: Color(0xFF1F1F1F),
+                                    color: AppColors.lemonGreen,
                                   ),
                                 )
                               : const Icon(Icons.g_mobiledata_rounded, size: 22, color: Color(0xFF4285F4)),
-                          label: const Text(
-                            'Sign in with Google',
-                            style: TextStyle(fontWeight: FontWeight.w700),
+                          label: Text(
+                            settings.isSyncing ? 'Cancel Sign-In' : 'Sign in with Google',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                         ),
                         OutlinedButton.icon(
@@ -1104,6 +1108,48 @@ class SettingsScreen extends StatelessWidget {
     );
   }
 
+  Future<AccountSwitchChoice> _promptAccountSwitch(
+    BuildContext context,
+    String? previousAccountId,
+    String newAccountId,
+  ) async {
+    if (!context.mounted) return AccountSwitchChoice.cancel;
+    final choice = await showDialog<AccountSwitchChoice>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Switch Synced Account?'),
+        content: Text(
+          'This device still has local data from "${previousAccountId ?? "another account"}".\n\n'
+          'You are signing in as "$newAccountId". How would you like to handle the existing local data?',
+          style: const TextStyle(fontSize: 13, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, AccountSwitchChoice.cancel),
+            child: const Text('Cancel Sign-In'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(ctx, AccountSwitchChoice.clearLocalAndLoadCloud),
+            child: const Text('Clear Local & Load Cloud'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppColors.lemonGreen,
+              foregroundColor: Colors.black,
+            ),
+            onPressed: () => Navigator.pop(ctx, AccountSwitchChoice.keepAndMerge),
+            child: const Text(
+              'Keep & Merge Local Data',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+    );
+    return choice ?? AccountSwitchChoice.cancel;
+  }
+
   Future<void> _handleGoogleSignIn(
     BuildContext context,
     SettingsProvider settings, {
@@ -1131,7 +1177,9 @@ class SettingsScreen extends StatelessWidget {
     }
 
     try {
-      final ok = await settings.signInWithGoogle();
+      final ok = await settings.signInWithGoogle(
+        onAccountSwitch: (prev, next) => _promptAccountSwitch(context, prev, next),
+      );
       if (!context.mounted) return;
       if (ok) {
         Provider.of<BookmarkProvider>(context, listen: false).reload();
@@ -1280,6 +1328,8 @@ class SettingsScreen extends StatelessWidget {
                 final ok = await settings.signInWithAppwriteEmail(
                   email: email,
                   password: pass,
+                  onAccountSwitch: (prev, next) =>
+                      _promptAccountSwitch(context, prev, next),
                 );
                 if (!context.mounted) return;
                 if (ok) {
@@ -1291,7 +1341,7 @@ class SettingsScreen extends StatelessWidget {
                     content: Text(
                       ok
                           ? 'Signed in & synced with Appwrite Cloud!'
-                          : 'Appwrite email sign-in failed.',
+                          : 'Appwrite email sign-in cancelled.',
                     ),
                   ),
                 );
@@ -1442,6 +1492,7 @@ class SettingsScreen extends StatelessWidget {
       final ok = await settings.signInWithGoogle(
         clientId: clientId,
         clientSecret: clientSecret,
+        onAccountSwitch: (prev, next) => _promptAccountSwitch(context, prev, next),
       );
       if (!context.mounted) return;
       if (ok) {

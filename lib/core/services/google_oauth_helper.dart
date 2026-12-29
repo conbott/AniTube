@@ -6,6 +6,10 @@ import 'dart:io';
 /// 1. `--dart-define=GOOGLE_CLIENT_ID=...` / `--dart-define=GOOGLE_CLIENT_SECRET=...`
 /// 2. Saved clientId on the user's profile
 /// 3. Local `google_oauth.json` beside the app executable or current directory
+///
+/// Security note: `GOOGLE_CLIENT_SECRET` is strictly optional for non-confidential
+/// Google Desktop ("Installed") OAuth clients (which rely on PKCE) and must never
+/// hold a confidential Web or server client secret in distributed binaries.
 class GoogleOAuthConfigHelper {
   static const String _envClientId = String.fromEnvironment('GOOGLE_CLIENT_ID');
   static const String _envClientSecret = String.fromEnvironment('GOOGLE_CLIENT_SECRET');

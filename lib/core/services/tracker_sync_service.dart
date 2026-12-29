@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
 import '../models/anime.dart';
@@ -21,12 +22,70 @@ class TrackerOAuthConfig {
 class TrackerSyncService {
   final http.Client _client;
   final AniListService _aniList;
+  HttpServer? _pendingOAuthServer;
+  StreamSubscription<HttpRequest>? _pendingOAuthSub;
+  Completer<String?>? _pendingOAuthCompleter;
+
+  @visibleForTesting
+  Future<void> Function(String url)? debugLaunchBrowser;
+  @visibleForTesting
+  Future<String> Function(String url, String callbackScheme)? debugWebAuth;
+  @visibleForTesting
+  bool? debugIsDesktopOverride;
 
   TrackerSyncService({
     http.Client? client,
     AniListService? aniList,
   })  : _client = client ?? http.Client(),
         _aniList = aniList ?? AniListService(client: client);
+
+  /// Immediately cancels any active desktop loopback OAuth flow, closing the
+  /// local HTTP server and completing the pending future with `null`.
+  Future<void> cancelPendingOAuth() async {
+    final completer = _pendingOAuthCompleter;
+    _pendingOAuthCompleter = null;
+    final sub = _pendingOAuthSub;
+    _pendingOAuthSub = null;
+    final srv = _pendingOAuthServer;
+    _pendingOAuthServer = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(null);
+    }
+    try {
+      await sub?.cancel();
+    } catch (_) {}
+    try {
+      await srv?.close(force: true);
+    } catch (_) {}
+  }
+
+  /// Generates a cryptographically random URL-safe OAuth `state` token (24 bytes).
+  static String generateOAuthState() {
+    final rng = Random.secure();
+    final bytes = Uint8List.fromList(
+      List<int>.generate(24, (_) => rng.nextInt(256)),
+    );
+    return base64Url.encode(bytes).replaceAll('=', '');
+  }
+
+  bool get _isDesktop =>
+      debugIsDesktopOverride ??
+      (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+
+  Future<void> _launchBrowser(String url) async {
+    final override = debugLaunchBrowser;
+    if (override != null) {
+      await override(url);
+      return;
+    }
+    if (Platform.isWindows) {
+      await Process.start('rundll32', ['url.dll,FileProtocolHandler', url]);
+    } else if (Platform.isMacOS) {
+      await Process.start('open', [url]);
+    } else if (Platform.isLinux) {
+      await Process.start('xdg-open', [url]);
+    }
+  }
 
   /// Generates a compliant PKCE code verifier (43-128 chars, valid for MAL OAuth2 `plain` mode).
   static String generatePkceVerifier() {
@@ -62,57 +121,83 @@ class TrackerSyncService {
       'response_type': 'token',
     });
 
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    if (_isDesktop) {
+      await cancelPendingOAuth();
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final completer = Completer<String?>();
+      late final StreamSubscription<HttpRequest> sub;
+      _pendingOAuthServer = server;
+      _pendingOAuthCompleter = completer;
+
       final timer = Timer(const Duration(minutes: 2), () {
         if (!completer.isCompleted) completer.complete(null);
-        server.close(force: true);
       });
 
       // Because AniList implicit grant returns `#access_token=...` in URL fragment, serve a tiny local bridge script
-      server.listen((req) async {
-        final tokenParam = req.uri.queryParameters['token'];
-        req.response.statusCode = 200;
-        req.response.headers.contentType = ContentType.html;
-        if (tokenParam != null && tokenParam.isNotEmpty) {
-          req.response.write(
-            '<html><body style="font-family:system-ui;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh">'
-            '<div><h2 style="color:#c6ff00">AniList Connected!</h2><p>You can close this tab and return to AniTube.</p></div></body></html>',
-          );
-          await req.response.close();
-          if (!completer.isCompleted) completer.complete(tokenParam);
-        } else {
-          req.response.write(
-            '<html><body style="font-family:system-ui;background:#111;color:#fff">'
-            '<script>const m=location.hash.match(/access_token=([^&]+)/);'
-            'if(m){location.replace("/done?token="+encodeURIComponent(m[1]));}</script>'
-            '<p>Completing AniList sign-in...</p></body></html>',
-          );
-          await req.response.close();
-        }
-      });
+      sub = server.listen(
+        (req) async {
+          final tokenParam = req.uri.queryParameters['token'];
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.html;
+          if (tokenParam != null && tokenParam.isNotEmpty) {
+            req.response.write(
+              '<html><body style="font-family:system-ui;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh">'
+              '<div><h2 style="color:#c6ff00">AniList Connected!</h2><p>You can close this tab and return to AniTube.</p></div></body></html>',
+            );
+            await req.response.close();
+            if (!completer.isCompleted) completer.complete(tokenParam);
+          } else {
+            req.response.write(
+              '<html><body style="font-family:system-ui;background:#111;color:#fff">'
+              '<script>const m=location.hash.match(/access_token=([^&]+)/);'
+              'if(m){location.replace("/done?token="+encodeURIComponent(m[1]));}</script>'
+              '<p>Completing AniList sign-in...</p></body></html>',
+            );
+            await req.response.close();
+          }
+        },
+        onError: (_) {
+          if (!completer.isCompleted) completer.complete(null);
+        },
+        onDone: () {
+          if (!completer.isCompleted) completer.complete(null);
+        },
+      );
+      _pendingOAuthSub = sub;
 
       // Note: AniList OAuth returns `#access_token=...` in URL fragment to our loopback bridge.
       try {
-        await Process.start('rundll32', ['url.dll,FileProtocolHandler', authUrl.toString()]);
+        await _launchBrowser(authUrl.toString());
         final tok = await completer.future;
-        timer.cancel();
-        await server.close(force: true);
         if (tok == null || tok.isEmpty) return null;
         final name = await fetchAniListViewerName(tok);
         if (name == null) return null;
         return (username: name, accessToken: tok);
-      } catch (_) {
+      } finally {
         timer.cancel();
-        await server.close(force: true);
-        rethrow;
+        if (identical(_pendingOAuthCompleter, completer)) {
+          _pendingOAuthCompleter = null;
+        }
+        if (identical(_pendingOAuthSub, sub)) {
+          _pendingOAuthSub = null;
+        }
+        if (identical(_pendingOAuthServer, server)) {
+          _pendingOAuthServer = null;
+        }
+        try {
+          await sub.cancel();
+        } catch (_) {}
+        try {
+          await server.close(force: true);
+        } catch (_) {}
       }
     } else {
-      final resultUrl = await FlutterWebAuth2.authenticate(
-        url: authUrl.toString(),
-        callbackUrlScheme: 'anitube',
-      );
+      final resultUrl = debugWebAuth != null
+          ? await debugWebAuth!(authUrl.toString(), 'anitube')
+          : await FlutterWebAuth2.authenticate(
+              url: authUrl.toString(),
+              callbackUrlScheme: 'anitube',
+            );
       final uri = Uri.parse(resultUrl);
       final fragParams = Uri.splitQueryString(uri.fragment);
       final tok = fragParams['access_token'] ?? uri.queryParameters['access_token'];
@@ -123,7 +208,8 @@ class TrackerSyncService {
     }
   }
 
-  /// Authenticates MyAnimeList (MAL v2 API) via standard OAuth2 PKCE (`plain` challenge).
+  /// Authenticates MyAnimeList (MAL v2 API) via standard OAuth2 PKCE (`plain` challenge)
+  /// with strict CSRF `state` verification on callback.
   Future<({String username, String accessToken, String? refreshToken})?> signInMal({
     required String clientId,
   }) async {
@@ -135,31 +221,56 @@ class TrackerSyncService {
     }
 
     final verifier = generatePkceVerifier();
+    final state = generateOAuthState();
     String redirectUri;
     String? authCode;
 
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    if (_isDesktop) {
+      await cancelPendingOAuth();
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       redirectUri = 'http://127.0.0.1:${server.port}/mal_callback';
       final completer = Completer<String?>();
+      late final StreamSubscription<HttpRequest> sub;
+      _pendingOAuthServer = server;
+      _pendingOAuthCompleter = completer;
+
       final timer = Timer(const Duration(minutes: 2), () {
         if (!completer.isCompleted) completer.complete(null);
-        server.close(force: true);
       });
 
-      server.listen((req) async {
-        req.response.statusCode = 200;
-        req.response.headers.contentType = ContentType.html;
-        req.response.write(
-          '<html><body style="font-family:system-ui;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh">'
-          '<div style="text-align:center"><h2 style="color:#c6ff00">MyAnimeList Connected!</h2>'
-          '<p>You can close this browser tab and return to AniTube.</p></div></body></html>',
-        );
-        await req.response.close();
-        if (!req.uri.path.contains('favicon') && !completer.isCompleted) {
-          completer.complete(req.uri.queryParameters['code']);
-        }
-      });
+      sub = server.listen(
+        (req) async {
+          final isFavicon = req.uri.path.contains('favicon');
+          final callbackState = req.uri.queryParameters['state'];
+          final callbackCode = req.uri.queryParameters['code'];
+          final stateOk =
+              callbackState != null && callbackState.isNotEmpty && callbackState == state;
+          final valid = !isFavicon && stateOk && callbackCode != null && callbackCode.isNotEmpty;
+
+          req.response.statusCode = (!isFavicon && !stateOk) ? HttpStatus.forbidden : HttpStatus.ok;
+          req.response.headers.contentType = ContentType.html;
+          req.response.write(
+            valid
+                ? '<html><body style="font-family:system-ui;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh">'
+                  '<div style="text-align:center"><h2 style="color:#c6ff00">MyAnimeList Connected!</h2>'
+                  '<p>You can close this browser tab and return to AniTube.</p></div></body></html>'
+                : '<html><body style="font-family:system-ui;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;height:100vh">'
+                  '<div style="text-align:center"><h2 style="color:#f87171">MyAnimeList Sign-In Rejected</h2>'
+                  '<p>Invalid or missing OAuth state. Please try again in AniTube.</p></div></body></html>',
+          );
+          await req.response.close();
+          if (!isFavicon && !completer.isCompleted) {
+            completer.complete(valid ? callbackCode : null);
+          }
+        },
+        onError: (_) {
+          if (!completer.isCompleted) completer.complete(null);
+        },
+        onDone: () {
+          if (!completer.isCompleted) completer.complete(null);
+        },
+      );
+      _pendingOAuthSub = sub;
 
       final authUrl = Uri.https('myanimelist.net', '/v1/oauth2/authorize', {
         'response_type': 'code',
@@ -167,14 +278,29 @@ class TrackerSyncService {
         'code_challenge': verifier,
         'code_challenge_method': 'plain',
         'redirect_uri': redirectUri,
+        'state': state,
       });
 
       try {
-        await Process.start('rundll32', ['url.dll,FileProtocolHandler', authUrl.toString()]);
+        await _launchBrowser(authUrl.toString());
         authCode = await completer.future;
       } finally {
         timer.cancel();
-        await server.close(force: true);
+        if (identical(_pendingOAuthCompleter, completer)) {
+          _pendingOAuthCompleter = null;
+        }
+        if (identical(_pendingOAuthSub, sub)) {
+          _pendingOAuthSub = null;
+        }
+        if (identical(_pendingOAuthServer, server)) {
+          _pendingOAuthServer = null;
+        }
+        try {
+          await sub.cancel();
+        } catch (_) {}
+        try {
+          await server.close(force: true);
+        } catch (_) {}
       }
     } else {
       redirectUri = 'anitube://mal-callback';
@@ -184,12 +310,21 @@ class TrackerSyncService {
         'code_challenge': verifier,
         'code_challenge_method': 'plain',
         'redirect_uri': redirectUri,
+        'state': state,
       });
-      final callbackUrl = await FlutterWebAuth2.authenticate(
-        url: authUrl.toString(),
-        callbackUrlScheme: 'anitube',
-      );
-      authCode = Uri.parse(callbackUrl).queryParameters['code'];
+      final callbackUrl = debugWebAuth != null
+          ? await debugWebAuth!(authUrl.toString(), 'anitube')
+          : await FlutterWebAuth2.authenticate(
+              url: authUrl.toString(),
+              callbackUrlScheme: 'anitube',
+            );
+      final callbackUri = Uri.tryParse(callbackUrl);
+      if (callbackUri == null) return null;
+      final callbackState = callbackUri.queryParameters['state'];
+      if (callbackState == null || callbackState.isEmpty || callbackState != state) {
+        return null;
+      }
+      authCode = callbackUri.queryParameters['code'];
     }
 
     if (authCode == null || authCode.isEmpty) return null;

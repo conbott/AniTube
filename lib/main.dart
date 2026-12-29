@@ -33,6 +33,29 @@ void _logError(String msg) {
   } catch (_) {}
 }
 
+Future<void> _restoreAppwriteSessionAsync(
+  SettingsProvider settingsProvider, {
+  String? customEndpoint,
+  String? customProjectId,
+}) async {
+  try {
+    await AppwriteSyncService.instance.initialize(
+      customEndpoint: customEndpoint,
+      customProjectId: customProjectId,
+    );
+    final activeAw = await AppwriteSyncService.instance.getCurrentUser();
+    if (activeAw != null) {
+      await settingsProvider.handleAppwriteSession(
+        activeAw.email,
+        activeAw.displayName,
+        triggerSync: false,
+      );
+    }
+  } catch (e) {
+    _logError('Async Appwrite session restore skipped: $e');
+  }
+}
+
 void main() async {
   runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
@@ -89,20 +112,8 @@ void main() async {
       history: historyProvider,
     );
 
-    // Initialize default Appwrite Cloud client + restore active session if configured
+    // Capture Appwrite config for non-blocking post-runApp session restore
     final initProf = storage.loadProfile();
-    await AppwriteSyncService.instance.initialize(
-      customEndpoint: initProf.appwriteEndpoint,
-      customProjectId: initProf.appwriteProjectId,
-    );
-    final activeAw = await AppwriteSyncService.instance.getCurrentUser();
-    if (activeAw != null) {
-      await settingsProvider.handleAppwriteSession(
-        activeAw.email,
-        activeAw.displayName,
-        triggerSync: false,
-      );
-    }
 
     try {
       await GoogleSyncService(storage).mergeFromLocalSnapshot();
@@ -165,6 +176,14 @@ void main() async {
       ),
     );
     _logError('runApp called successfully');
+
+    unawaited(
+      _restoreAppwriteSessionAsync(
+        settingsProvider,
+        customEndpoint: initProf.appwriteEndpoint,
+        customProjectId: initProf.appwriteProjectId,
+      ),
+    );
   }, (error, stack) {
     _logError('Uncaught zone error: $error\n$stack');
   });

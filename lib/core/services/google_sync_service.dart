@@ -36,6 +36,32 @@ class GoogleSyncService {
   final http.Client _client;
   String? _cachedAccessToken;
   DateTime? _tokenExpiry;
+  HttpServer? _pendingOAuthServer;
+  StreamSubscription<HttpRequest>? _pendingOAuthSub;
+  Completer<String?>? _pendingOAuthCompleter;
+
+  @visibleForTesting
+  Future<void> Function(String url)? debugLaunchExternalBrowser;
+
+  /// Immediately cancels any pending desktop loopback Google OAuth flow,
+  /// closing the local HTTP server and completing the pending future with `null`.
+  Future<void> cancelPendingOAuth() async {
+    final completer = _pendingOAuthCompleter;
+    _pendingOAuthCompleter = null;
+    final sub = _pendingOAuthSub;
+    _pendingOAuthSub = null;
+    final srv = _pendingOAuthServer;
+    _pendingOAuthServer = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(null);
+    }
+    try {
+      await sub?.cancel();
+    } catch (_) {}
+    try {
+      await srv?.close(force: true);
+    } catch (_) {}
+  }
 
   /// Shared across all provider instances so state changes batch cleanly into at
   /// most one background cloud sync every 5 minutes, only when data actually changed.
@@ -179,7 +205,8 @@ class GoogleSyncService {
 
   /// Opens the user's browser for standard Google OAuth 2.0 PKCE loopback login
   /// using a Desktop/Installed-App OAuth Client ID and exchanges tokens.
-  Future<GoogleSignInResult> signInWithLoopback({
+  /// Returns `null` when cancelled via [cancelPendingOAuth] or timed out.
+  Future<GoogleSignInResult?> signInWithLoopback({
     required String clientId,
     String? clientSecret,
     Duration timeout = const Duration(minutes: 2),
@@ -189,12 +216,52 @@ class GoogleSyncService {
       throw ArgumentError('A Google OAuth Desktop Client ID is required.');
     }
 
+    await cancelPendingOAuth();
+
     final verifier = _randomUrlSafe(64);
     final challenge = _pkceChallenge(verifier);
     final state = _randomUrlSafe(24);
 
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final redirectUri = 'http://127.0.0.1:${server.port}/oauth2callback';
+    final completer = Completer<String?>();
+    late final StreamSubscription<HttpRequest> sub;
+    _pendingOAuthServer = server;
+    _pendingOAuthCompleter = completer;
+
+    sub = server.listen(
+      (HttpRequest req) async {
+        final qState = req.uri.queryParameters['state'];
+        final qCode = req.uri.queryParameters['code'];
+        final qErr = req.uri.queryParameters['error'];
+
+        req.response.statusCode = 200;
+        req.response.headers.contentType = ContentType.html;
+        req.response.write(
+          qCode != null && qState == state
+              ? '<html><body style="background:#0C0C0C;color:#CCFF00;font-family:sans-serif;text-align:center;padding:60px;"><h2>AniTube Connected!</h2><p style="color:#fff;">You can close this tab and return to AniTube.</p></body></html>'
+              : '<html><body style="background:#0C0C0C;color:#ff5555;font-family:sans-serif;text-align:center;padding:60px;"><h2>Sign-in Cancelled or Failed</h2><p>${qErr ?? "Invalid state"}</p></body></html>',
+        );
+        await req.response.close();
+
+        if (req.uri.path.contains('favicon')) return;
+        if (completer.isCompleted) return;
+        if (qErr != null) {
+          completer.completeError(Exception('Google OAuth error: $qErr'));
+        } else if (qCode == null || qState != state) {
+          completer.completeError(Exception('Missing auth code'));
+        } else {
+          completer.complete(qCode);
+        }
+      },
+      onError: (_) {
+        if (!completer.isCompleted) completer.complete(null);
+      },
+      onDone: () {
+        if (!completer.isCompleted) completer.complete(null);
+      },
+    );
+    _pendingOAuthSub = sub;
 
     try {
       final authUri = Uri.https('accounts.google.com', '/o/oauth2/v2/auth', {
@@ -209,28 +276,16 @@ class GoogleSyncService {
         'state': state,
       });
 
-      await _launchExternalBrowser(authUri.toString());
+      final launcher = debugLaunchExternalBrowser ?? _launchExternalBrowser;
+      await launcher(authUri.toString());
 
-      final code = await server.first
-          .timeout(timeout)
-          .then((HttpRequest req) async {
-        final qState = req.uri.queryParameters['state'];
-        final qCode = req.uri.queryParameters['code'];
-        final qErr = req.uri.queryParameters['error'];
-
-        req.response.statusCode = 200;
-        req.response.headers.contentType = ContentType.html;
-        req.response.write(
-          qCode != null && qState == state
-              ? '<html><body style="background:#0C0C0C;color:#CCFF00;font-family:sans-serif;text-align:center;padding:60px;"><h2>AniTube Connected!</h2><p style="color:#fff;">You can close this tab and return to AniTube.</p></body></html>'
-              : '<html><body style="background:#0C0C0C;color:#ff5555;font-family:sans-serif;text-align:center;padding:60px;"><h2>Sign-in Cancelled or Failed</h2><p>${qErr ?? "Invalid state"}</p></body></html>',
-        );
-        await req.response.close();
-
-        if (qErr != null) throw Exception('Google OAuth error: $qErr');
-        if (qCode == null || qState != state) throw Exception('Missing auth code');
-        return qCode;
-      });
+      String? code;
+      try {
+        code = await completer.future.timeout(timeout);
+      } on TimeoutException {
+        return null;
+      }
+      if (code == null || code.isEmpty) return null;
 
       final tokenBody = <String, String>{
         'client_id': trimmedId,
@@ -269,7 +324,21 @@ class GoogleSyncService {
         accessToken: accessToken,
       );
     } finally {
-      await server.close(force: true);
+      if (identical(_pendingOAuthCompleter, completer)) {
+        _pendingOAuthCompleter = null;
+      }
+      if (identical(_pendingOAuthSub, sub)) {
+        _pendingOAuthSub = null;
+      }
+      if (identical(_pendingOAuthServer, server)) {
+        _pendingOAuthServer = null;
+      }
+      try {
+        await sub.cancel();
+      } catch (_) {}
+      try {
+        await server.close(force: true);
+      } catch (_) {}
     }
   }
 

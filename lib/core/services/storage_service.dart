@@ -33,6 +33,7 @@ class StorageService {
   static const String _keyDeletedMangaBookmarks = 'anitube_deleted_manga_bookmarks';
   static const String _keyMangaUpdateStates = 'anitube_manga_update_states';
   static const String _keyLastSyncedCloudSignature = 'anitube_last_synced_cloud_sig';
+  static const String _keyLastSyncedAccountId = 'anitube_last_synced_account_id';
 
   static final DateTime _epochUtc = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 
@@ -595,6 +596,58 @@ class StorageService {
     } else {
       await _prefs.setString(_keyLastSyncedCloudSignature, signature);
     }
+  }
+
+  /// Normalized lowercase account identifier (email or userId) whose local
+  /// synced data currently resides on disk. Intentionally retained across
+  /// regular sign-out and cleared only by [clearLocalAccountData].
+  String? loadLastSyncedAccountId() {
+    final v = _prefs.getString(_keyLastSyncedAccountId)?.trim().toLowerCase();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  Future<void> saveLastSyncedAccountId(String? accountId) async {
+    final normalized = accountId?.trim().toLowerCase() ?? '';
+    if (normalized.isEmpty) {
+      await _prefs.remove(_keyLastSyncedAccountId);
+    } else {
+      await _prefs.setString(_keyLastSyncedAccountId, normalized);
+    }
+  }
+
+  /// Returns `true` when any local synced user data or deletion tombstones exist.
+  bool hasLocalUserData() {
+    return loadSubscriptions().isNotEmpty ||
+        loadMangaBookmarks().isNotEmpty ||
+        loadHistory().isNotEmpty ||
+        loadReadHistory().isNotEmpty ||
+        loadDeletedSubscriptions().isNotEmpty ||
+        loadDeletedMangaBookmarks().isNotEmpty ||
+        loadDeletedHistory().isNotEmpty ||
+        loadDeletedReadHistory().isNotEmpty;
+  }
+
+  /// Clears local account-scoped synced data and tombstones without deleting
+  /// downloaded video/EPUB files on disk or UI preferences (theme, DoH, etc.).
+  Future<void> clearLocalAccountData() async {
+    await _prefs.remove(_keySubscriptions);
+    await _prefs.remove(_keySubscriptionUpdatedAt);
+    await _prefs.remove(_keyDeletedSubscriptions);
+    await _prefs.remove(_keyMangaBookmarks);
+    await _prefs.remove(_keyMangaBookmarkUpdatedAt);
+    await _prefs.remove(_keyDeletedMangaBookmarks);
+    await _prefs.remove(_keyMangaUpdateStates);
+    await _prefs.remove(_keyHistory);
+    await _prefs.remove(_keyDeletedHistory);
+    await _prefs.remove(_keyHistoryClearedAt);
+    await _prefs.remove(_keyReadHistory);
+    await _prefs.remove(_keyDeletedReadHistory);
+    await _prefs.remove(_keyReadHistoryClearedAt);
+    await _prefs.remove(_keyReadChaptersMap);
+    await _prefs.remove(_keySeenEpisodes);
+    await _prefs.remove(_keyTotalWatchSeconds);
+    await _prefs.remove(_keyLastSyncedCloudSignature);
+    await _prefs.remove(_keyLastSyncedAccountId);
   }
 
   static Map<String, dynamic> _compactAnimeJson(Anime a) => {

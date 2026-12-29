@@ -20,14 +20,17 @@ class DownloadService {
 
   final http.Client _client;
   final Future<Directory> Function()? _epubDirOverride;
+  final Future<Directory> Function()? _downloadsDirOverride;
   final AndroidDownloadSaveFn? _androidSaveOverride;
 
   DownloadService({
     http.Client? client,
     @visibleForTesting Future<Directory> Function()? epubDirOverride,
+    @visibleForTesting Future<Directory> Function()? downloadsDirOverride,
     @visibleForTesting AndroidDownloadSaveFn? androidSaveOverride,
   })  : _client = client ?? http.Client(),
         _epubDirOverride = epubDirOverride,
+        _downloadsDirOverride = downloadsDirOverride,
         _androidSaveOverride = androidSaveOverride;
 
   /// Sanitizes a human-readable `.epub` filename (e.g., `Zaregoto - 1. The Kubikiri Cycle.epub`),
@@ -343,6 +346,13 @@ class DownloadService {
   }
 
   Future<Directory> getDownloadsDirectory() async {
+    if (_downloadsDirOverride != null) {
+      final overrideDir = await _downloadsDirOverride();
+      if (!await overrideDir.exists()) {
+        await overrideDir.create(recursive: true);
+      }
+      return overrideDir;
+    }
     final String baseDir;
     if (Platform.isWindows) {
       baseDir = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
@@ -369,23 +379,25 @@ class DownloadService {
   }) async {
     final dir = await getDownloadsDirectory();
 
-    // Direct MP4 fallback
+    // Direct MP4 fallback (atomic .part -> rename)
     if (!streamUrl.contains('.m3u8')) {
       final outFile = File('${dir.path}${Platform.pathSeparator}$fileBaseName.mp4');
+      final tempFile = File('${outFile.path}.part');
       final req = http.Request('GET', Uri.parse(streamUrl));
       req.headers.addAll(headers);
       final streamed = await _client.send(req).timeout(const Duration(seconds: 20));
       if (streamed.statusCode != 200) {
+        await streamed.stream.drain<void>();
         throw Exception('HTTP ${streamed.statusCode}');
       }
+      if (await tempFile.exists()) await tempFile.delete();
       final total = streamed.contentLength ?? 0;
       int received = 0;
-      final sink = outFile.openWrite();
+      final sink = tempFile.openWrite();
+      bool sinkClosed = false;
       try {
         await for (final chunk in streamed.stream) {
           if (isCancelled?.call() == true) {
-            await sink.close();
-            if (await outFile.exists()) await outFile.delete();
             throw Exception('Cancelled');
           }
           sink.add(chunk);
@@ -393,8 +405,19 @@ class DownloadService {
           if (total > 0) onProgress((received / total).clamp(0.0, 0.99));
         }
         await sink.flush();
-      } finally {
         await sink.close();
+        sinkClosed = true;
+        await tempFile.rename(outFile.path);
+      } catch (_) {
+        if (!sinkClosed) {
+          try {
+            await sink.close();
+          } catch (_) {}
+        }
+        try {
+          if (await tempFile.exists()) await tempFile.delete();
+        } catch (_) {}
+        rethrow;
       }
       onProgress(1.0);
       return outFile;
@@ -453,6 +476,7 @@ class DownloadService {
     if (await tempFile.exists()) await tempFile.delete();
 
     final sink = tempFile.openWrite();
+    bool sinkClosed = false;
     try {
       const batchSize = 4;
       int completed = 0;
@@ -487,15 +511,21 @@ class DownloadService {
         }
       }
       await sink.flush();
-    } catch (e) {
       await sink.close();
-      if (await tempFile.exists()) await tempFile.delete();
+      sinkClosed = true;
+      await tempFile.rename(outFile.path);
+    } catch (_) {
+      if (!sinkClosed) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      try {
+        if (await tempFile.exists()) await tempFile.delete();
+      } catch (_) {}
       rethrow;
     }
 
-    await sink.close();
-    if (await outFile.exists()) await outFile.delete();
-    await tempFile.rename(outFile.path);
     onProgress(1.0);
     return outFile;
   }
